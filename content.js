@@ -121,6 +121,14 @@
   // long "mid-answer" patience instead of ANSWER_QUIET_MS, and the 15s
   // no-answer exit doesn't apply there at all.
   const AI_MODE_EMPTY_QUIET_MS = 45000;
+  // An AI Overview panel that is on the page but not finished yet: Google
+  // shows its heading and a moving shimmer while it writes, and the shimmer
+  // changes nothing in the page's text - so ANSWER_QUIET_MS (12s of no text
+  // change) used to read a still-loading overview as "no answer coming" and
+  // leave for AI Mode seconds before the overview appeared. While the panel
+  // is unfinished (see aiAnswerFinished), only this much silence gives up on
+  // it - the same patience as a half-written answer.
+  const AI_OVERVIEW_LOADING_QUIET_MS = 45000;
   // Google's answer streaming fires mutations in bursts; re-reading the page on
   // every single one would mean hundreds of full innerText reads a second.
   // Coalesced on a timestamp rather than a timer, because a timer is the one
@@ -288,6 +296,15 @@
   // answer coming - is told apart from one still being written.
   function hasAiAnswerSign(text) {
     return /\bAI Overview\b/.test(text || "");
+  }
+
+  // Google ends a finished AI answer (AI Overview or AI Mode) with this
+  // notice; while the answer is still loading it isn't there yet. If Google
+  // ever rewords it, the only effect is waiting the longer loading patience
+  // (AI_OVERVIEW_LOADING_QUIET_MS) before moving on - never leaving early.
+  const AI_ANSWER_DONE_RE = /\bAI responses may include mistakes\b|\bGenerative AI is experimental\b/i;
+  function aiAnswerFinished(text) {
+    return AI_ANSWER_DONE_RE.test(text || "");
   }
 
   // Google's own "you've used up your AI answers for now" message, e.g. in AI
@@ -667,7 +684,11 @@
       const answered = answeredCount(parseAnswer(text, n), n);
       if (answered === n) return COMPLETE_QUIET_MS;
       if (answered > 0) return PARTIAL_QUIET_MS;
-      return inAiMode ? AI_MODE_EMPTY_QUIET_MS : ANSWER_QUIET_MS;
+      if (inAiMode) return AI_MODE_EMPTY_QUIET_MS;
+      // An AI Overview is on the page but hasn't finished: it is loading.
+      if (hasAiAnswerSign(text) && !aiAnswerFinished(text)) return AI_OVERVIEW_LOADING_QUIET_MS;
+      // No AI Overview at all, or one that finished without our format.
+      return ANSWER_QUIET_MS;
     };
     const noAnswerFn = inAiMode
       ? () => false
@@ -765,6 +786,7 @@
       endLineSeen: parsed.ended,
       answeredBy: inAiMode ? "AI Mode" : "AI Overview",
       aiAnswerOnPage: hasAiAnswerSign(answerText),
+      aiAnswerFinished: aiAnswerFinished(answerText),
       pageTextLength: answerText.length,
       results,
     });
@@ -782,7 +804,7 @@
   // Exposed for the offline parser tests only (see tests/). In the extension
   // this script is never loaded as a module, so this branch never runs.
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { parseAnswer, parseBlock, answeredCount, waitForAnswer, isStillGenerating, hasAiAnswerSign, isAiLimited, findAiModeTab, runBatch };
+    module.exports = { parseAnswer, parseBlock, answeredCount, waitForAnswer, isStillGenerating, hasAiAnswerSign, aiAnswerFinished, isAiLimited, findAiModeTab, runBatch };
     return;
   }
 

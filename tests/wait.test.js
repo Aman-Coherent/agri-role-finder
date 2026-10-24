@@ -157,13 +157,34 @@ test("while the AI Overview is still being written, it keeps waiting past 15s an
   assert.strictEqual(result.noAiAnswer, false);
 });
 
-test("an AI Overview that ignores the answer format is given up on after it goes quiet, not after the 2-minute limit", async () => {
+test("a FINISHED AI Overview that ignores the answer format is given up on after it goes quiet, not after the 2-minute limit", async () => {
   const clock = makeClock();
-  const page = { text: `${RESULTS_PAGE}\nAI Overview\nThese companies supply agricultural inputs across India.` };
+  // Finished: Google's closing notice is there.
+  const page = {
+    text: `${RESULTS_PAGE}\nAI Overview\nThese companies supply agricultural inputs across India.\nAI responses may include mistakes. Learn more`,
+  };
   const loaded = loadPage(clock, page, new Map());
   const waited = await runUntilDone(clock, loaded, 300);
   assert.strictEqual(loaded.reloads.count, 1);
   assert.ok(waited <= 14, `gave up after ${waited}s`);
+});
+
+test("an AI Overview that never finishes loading is given up on after 45 silent seconds - a run can't hang on it", async () => {
+  const clock = makeClock();
+  const page = { text: `${RESULTS_PAGE}\nAI Overview`, clicks: 0 };
+  page.aiModeTab = { onClick: () => page.clicks++ };
+  const loaded = loadPage(clock, page, new Map());
+  loaded.api.runBatch(ITEMS, "b_1");
+  await clock.advance(40000);
+  assert.strictEqual(page.clicks, 0, "still patient at 40s");
+  await clock.advance(10000);
+  assert.strictEqual(page.clicks, 1, "AI Mode tried once the overview stayed silent for 45s");
+});
+
+test("Google's 'finished' notice is recognised", () => {
+  const { api } = loadPage(makeClock(), { text: "" }, new Map());
+  assert.strictEqual(api.aiAnswerFinished("…End.\nAI responses may include mistakes. Learn more"), true);
+  assert.strictEqual(api.aiAnswerFinished("AI Overview\n"), false);
 });
 
 test("a partly written answer is still given the long patience (Google pauses mid-answer)", async () => {
@@ -327,4 +348,24 @@ test("ordinary text mentioning limits is not mistaken for Google's AI limit", ()
   const { api } = loadPage(makeClock(), { text: "" }, new Map());
   assert.strictEqual(api.isAiLimited(LIMIT_TEXT), true);
   assert.strictEqual(api.isAiLimited("DESCRIPTION: The company sells speed limit signs and AI-based request routing."), false);
+});
+
+// --- An AI Overview that is still loading ---
+
+const OVERVIEW_ANSWER = `AI Overview\n` + [1, 2, 3]
+  .map((i) => `COMPANY ${i}\nDESCRIPTION: Company ${i} sells seeds.\nENTITY: Seeds & biologicals | ROLES: Seed Distributor [Distributor]`)
+  .join("\n") + "\nEND OF ANSWERS\nAI responses may include mistakes. Learn more";
+
+test("an AI Overview still loading silently (only its animation moving) is waited for - not left for AI Mode", async () => {
+  const clock = makeClock();
+  // The panel is there, but nothing of the answer is written for 30s.
+  const page = { text: `${RESULTS_PAGE}\nAI Overview`, clicks: 0 };
+  page.aiModeTab = { onClick: () => page.clicks++ };
+  clock.setTimeout(() => (page.text = `${RESULTS_PAGE}\n${OVERVIEW_ANSWER}`), 30000);
+  const loaded = loadPage(clock, page, new Map());
+  await runUntilDone(clock, loaded, 120);
+  assert.strictEqual(page.clicks, 0, "AI Mode not clicked while the AI Overview was loading");
+  const result = loaded.sent.find((m) => m.type === "RESULT");
+  assert.ok(result, "the AI Overview's answer was read");
+  assert.deepStrictEqual(result.results.map((r) => r.status), ["found", "found", "found"]);
 });
