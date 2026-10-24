@@ -638,12 +638,16 @@ test("if Chrome moves the AI Mode page to its unreadable chrome:// page, the tab
 
 // --- Google's AI answer limit ---
 
-async function hitLimit(h) {
+// The tests just below use where: "results" - the limit on the normal results
+// page, which pauses the run. The limit in AI Mode (which does not) is tested
+// further down.
+async function hitLimit(h, where = "results") {
   const tab = h.workerTab();
   const sender = { tab: { id: tab.id, url: tab.url } };
   const current = await h.send({ type: "GET_CURRENT" }, sender);
-  await h.send({ type: "AI_LIMITED", batchToken: current.batchToken }, sender);
+  await h.send({ type: "AI_LIMITED", batchToken: current.batchToken, where }, sender);
   await settle();
+  return current;
 }
 async function fireCooldown(h) {
   assert.ok(h.alarms.has("arf-ai-cooldown"), "a cool-down timer is set");
@@ -822,4 +826,106 @@ test("a project without a choice (or made before the choice existed) asks for ev
   await h.start(await h.create(["A"]));
   assert.deepStrictEqual(JSON.parse(JSON.stringify(h.project().fields)), ["description", "entities", "roles", "businessType"]);
   assert.match(new URL(h.workerTab().url).searchParams.get("q"), /LIST - each line is an entity/);
+});
+
+// --- Google's AI limit hit in AI Mode: the run carries on, only AI Mode rests ---
+
+async function getCurrent(h) {
+  const tab = h.workerTab();
+  return h.send({ type: "GET_CURRENT" }, { tab: { id: tab.id, url: tab.url } });
+}
+
+test("the AI limit in AI Mode does NOT pause the run - AI Mode rests, the batch waits for it, the rest carries on", async () => {
+  const h = makeHarness();
+  await h.start(await h.create(["A", "B", "C", "D", "E", "F"]));
+  const before = Date.now();
+  await hitLimit(h, "ai_mode");
+
+  assert.strictEqual(h.engine().isPaused, false, "the run is not paused");
+  assert.ok(h.engine().aiModeBlockedUntil >= before + 5 * 60000, "AI Mode rests 5 minutes");
+  assert.strictEqual(h.alarms.has("arf-ai-cooldown"), false, "no pause timer");
+  for (const n of ["A", "B", "C"]) {
+    assert.strictEqual(h.byName(n).status, "pending", n);
+    assert.strictEqual(h.byName(n).attempts, 0, `${n}: no try counted`);
+    assert.strictEqual(h.byName(n).notBefore, h.engine().aiModeBlockedUntil, `${n} waits for AI Mode`);
+  }
+
+  await h.nextBatch();
+  const current = await getCurrent(h);
+  assert.deepStrictEqual(current.items.map((i) => i.company_name), ["D", "E", "F"], "the run carries on with other companies");
+  assert.strictEqual(current.aiModeAllowed, false, "the page is told not to use AI Mode");
+  await h.answer(answers());
+  assert.strictEqual(h.byName("D").status, "found", "AI Overview answers still come in");
+});
+
+test("during the rest, a batch with no AI Overview waits for AI Mode instead of using up a try", async () => {
+  const h = makeHarness();
+  await h.start(await h.create(["A", "B", "C", "D", "E", "F"]));
+  await hitLimit(h, "ai_mode");
+  await h.nextBatch();
+  const tab = h.workerTab();
+  const sender = { tab: { id: tab.id, url: tab.url } };
+  const current = await getCurrent(h);
+  await h.send({
+    type: "RESULT", batchToken: current.batchToken, noAiAnswer: true, answeredBy: "ai_overview",
+    results: current.items.map((it) => ({ itemId: it.itemId, status: "deferred" })),
+  }, sender);
+  await settle();
+  for (const n of ["D", "E", "F"]) {
+    assert.strictEqual(h.byName(n).status, "pending", n);
+    assert.strictEqual(h.byName(n).attempts, 0, `${n}: no try counted`);
+    assert.strictEqual(h.byName(n).notBefore, h.engine().aiModeBlockedUntil);
+  }
+});
+
+test("when only companies waiting for AI Mode are left, the run waits for them instead of ending - then searches them with AI Mode", async () => {
+  const h = makeHarness();
+  const pid = await h.create(["A", "B", "C"]);
+  await h.start(pid);
+  await hitLimit(h, "ai_mode");
+  await h.nextBatch();
+  assert.strictEqual(h.engine().isRunning, true, "not finished - companies are still waiting");
+  assert.ok([...h.alarms.keys()].some((n) => n.startsWith("arf-next-")), "it checks back later");
+  assert.deepStrictEqual(h.engine().workers[0].currentItemIds, [], "nothing searched meanwhile");
+
+  // The rest ends.
+  await h.ctx.mutateEngine(() => ({ aiModeBlockedUntil: Date.now() - 1 }));
+  const key = ARF_STORE.chunkKey(pid, 0);
+  h.store[key] = h.store[key].map((it) => ({ ...it, notBefore: Date.now() - 1 }));
+  await h.nextBatch();
+  const current = await getCurrent(h);
+  assert.deepStrictEqual(current.items.map((i) => i.company_name), ["A", "B", "C"]);
+  assert.strictEqual(current.aiModeAllowed, true, "AI Mode may be used again");
+});
+
+test("AI Mode's rest grows 5, 10, 20... if it is hit again right after; another tab hitting it mid-rest doesn't lengthen it", async () => {
+  const h = makeHarness();
+  await h.start(await h.create(Array.from({ length: 30 }, (_, i) => `C${i}`)));
+  const t0 = Date.now();
+  await hitLimit(h, "ai_mode");
+  const firstUntil = h.engine().aiModeBlockedUntil;
+  assert.ok(firstUntil - t0 >= 5 * 60000 && firstUntil - t0 < 6 * 60000);
+
+  await h.nextBatch();
+  await hitLimit(h, "ai_mode"); // still resting: same end time, not a second hit
+  assert.strictEqual(h.engine().aiModeBlockedUntil, firstUntil);
+  assert.strictEqual(h.engine().aiModeLimitHits, 1);
+
+  await h.ctx.mutateEngine(() => ({ aiModeBlockedUntil: Date.now() - 1 })); // rest over
+  await h.nextBatch();
+  const t1 = Date.now();
+  await hitLimit(h, "ai_mode"); // hit again straight away
+  assert.ok(h.engine().aiModeBlockedUntil - t1 >= 10 * 60000, "second rest is 10 minutes");
+  assert.strictEqual(h.engine().aiModeLimitHits, 2);
+});
+
+test("only an answer from AI Mode itself resets AI Mode's rest ladder", async () => {
+  const h = makeHarness();
+  await h.start(await h.create(Array.from({ length: 12 }, (_, i) => `C${i}`)));
+  await h.ctx.mutateEngine(() => ({ aiModeLimitHits: 2 }));
+  await h.answer(answers(), { answeredBy: "ai_overview" });
+  assert.strictEqual(h.engine().aiModeLimitHits, 2, "an AI Overview answer says nothing about AI Mode");
+  await h.nextBatch();
+  await h.answer(answers(), { answeredBy: "ai_mode" });
+  assert.strictEqual(h.engine().aiModeLimitHits, 0);
 });

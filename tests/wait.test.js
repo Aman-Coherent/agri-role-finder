@@ -369,3 +369,51 @@ test("an AI Overview still loading silently (only its animation moving) is waite
   assert.ok(result, "the AI Overview's answer was read");
   assert.deepStrictEqual(result.results.map((r) => r.status), ["found", "found", "found"]);
 });
+
+// --- AI Mode resting (Google's AI limit was hit in AI Mode) ---
+
+test("the AI limit in AI Mode is reported as 'ai_mode'; on the results page as 'results'", async () => {
+  const clock = makeClock();
+  const page = { text: NO_RESULTS_PAGE };
+  page.aiModeTab = { onClick: () => (page.text = `AI Mode\n${LIMIT_TEXT}\nAsk anything`) };
+  const loaded = loadPage(clock, page, new Map());
+  loaded.api.runBatch(ITEMS, "b_1");
+  await clock.advance(25000);
+  assert.strictEqual(loaded.sent.find((m) => m.type === "AI_LIMITED").where, "ai_mode");
+
+  const clock2 = makeClock();
+  const onResults = loadPage(clock2, { text: `${RESULTS_PAGE}\n${LIMIT_TEXT}` }, new Map());
+  onResults.api.runBatch(ITEMS, "b_2");
+  await clock2.advance(2000);
+  assert.strictEqual(onResults.sent.find((m) => m.type === "AI_LIMITED").where, "results");
+});
+
+test("while AI Mode is resting, no AI Overview means: don't click AI Mode, reload once, then the batch waits for AI Mode", async () => {
+  const clock = makeClock();
+  const session = new Map();
+  const page = { text: NO_RESULTS_PAGE, clicks: 0 };
+  page.aiModeTab = { onClick: () => page.clicks++ };
+
+  const first = loadPage(clock, page, session);
+  first.api.runBatch(ITEMS, "b_1", { aiModeAllowed: false });
+  for (let s = 0; s < 60 && !first.reloads.count; s++) await clock.advance(1000);
+  assert.strictEqual(page.clicks, 0, "AI Mode not clicked while it rests");
+  assert.strictEqual(first.reloads.count, 1, "the normal page gets its one reload");
+
+  const second = loadPage(clock, page, session);
+  second.api.runBatch(ITEMS, "b_1", { aiModeAllowed: false });
+  for (let s = 0; s < 60 && !second.sent.some((m) => m.type === "RESULT"); s++) await clock.advance(1000);
+  const result = second.sent.find((m) => m.type === "RESULT");
+  assert.deepStrictEqual(result.results.map((r) => r.status), ["deferred", "deferred", "deferred"]);
+  assert.strictEqual(result.answeredBy, "ai_overview");
+  assert.strictEqual(page.clicks, 0);
+});
+
+test("while AI Mode is resting, an AI Overview answer is used as normal", async () => {
+  const clock = makeClock();
+  const page = { text: `${RESULTS_PAGE}\n${OVERVIEW_ANSWER}` };
+  const loaded = loadPage(clock, page, new Map());
+  loaded.api.runBatch(ITEMS, "b_1", { aiModeAllowed: false });
+  await clock.advance(2000);
+  assert.deepStrictEqual(loaded.sent.find((m) => m.type === "RESULT").results.map((r) => r.status), ["found", "found", "found"]);
+});

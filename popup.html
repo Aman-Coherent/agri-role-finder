@@ -19,6 +19,10 @@
     }
     #engineBanner.running { background: #e6f4ea; color: #0a8043; }
     #engineBanner.paused { background: #fff3cd; color: #7a5c00; }
+    #aiModeNotice {
+      margin-top: 8px; padding: 8px; background: #e8f0fe; border: 1px solid #c6dafc;
+      border-radius: 4px; display: none; font-size: 12px;
+    }
     #pauseBanner {
       margin-top: 8px; padding: 8px; background: #fff3cd; border: 1px solid #ffe08a;
       border-radius: 4px; display: none;
@@ -131,6 +135,7 @@
   </div>
 
   <div id="pauseBanner"></div>
+  <div id="aiModeNotice"></div>
   <progress id="progressBar" max="100" value="0" style="display:none;"></progress>
   <div id="currentItem"></div>
   <div id="rateEta"></div>

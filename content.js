@@ -664,10 +664,13 @@
         return;
       }
     }
-    await runBatch(items, batchToken);
+    // aiModeAllowed is false while AI Mode is resting after Google's AI
+    // limit was hit there (see handleAiLimited in background.js).
+    await runBatch(items, batchToken, { aiModeAllowed: current.aiModeAllowed !== false });
   }
 
-  async function runBatch(items, batchToken) {
+  async function runBatch(items, batchToken, opts = {}) {
+    const aiModeAllowed = opts.aiModeAllowed !== false;
     const n = items.length;
     // Remembered per tab across page loads (sessionStorage), so the page
     // that loads after the AI Mode tab is clicked knows it is the AI Mode
@@ -699,12 +702,15 @@
     // answer another full wait if it clears, rather than throwing the batch
     // away over an interruption that has since been resolved.
     // Google's AI answer limit: not this batch's fault, and nothing to be
-    // read until it lifts. Hand it to background.js (pause + cool-down) and
-    // stop - no reload, no AI Mode click, nothing counted against the
-    // companies.
+    // read until it lifts. Hand it to background.js and stop - no reload, no
+    // AI Mode click, nothing counted against the companies. Where it showed
+    // decides what happens next: in AI Mode, only AI Mode rests and the run
+    // carries on with AI Overviews; on the results page itself (AI Overviews
+    // limited too), the run pauses.
     if (outcome === "ai_limit" || (outcome !== "ready" && isAiLimited(pageText()))) {
-      debug(`runBatch: Google's AI request limit reached (${inAiMode ? "AI Mode" : "results page"}) - pausing the run`);
-      chrome.runtime.sendMessage({ type: "AI_LIMITED", batchToken });
+      const where = inAiMode ? "ai_mode" : "results";
+      debug(`runBatch: Google's AI request limit reached (${where})`);
+      chrome.runtime.sendMessage({ type: "AI_LIMITED", batchToken, where });
       return;
     }
 
@@ -730,7 +736,7 @@
     // parsed, that data is reported immediately instead - asking again would
     // re-ask the whole batch and could come back worse, and the engine only
     // accepts one RESULT per batch.
-    if (answered === 0 && !inAiMode) {
+    if (answered === 0 && !inAiMode && aiModeAllowed) {
       const aiModeTab = findAiModeTab();
       if (aiModeTab) {
         sessionStorage.setItem(aiModeKey, "1");
@@ -740,7 +746,7 @@
         // A page load ends this script here; the AI Mode page's own copy
         // runs the AI Mode step. If Google switched without one, carry on.
         await new Promise((r) => setTimeout(r, AI_MODE_SWITCH_MS));
-        await runBatch(items, batchToken);
+        await runBatch(items, batchToken, opts);
         return;
       }
     }
@@ -764,8 +770,14 @@
       debug(`runBatch: retry also came back empty - reporting ${n} missing and moving on`);
     }
 
+    // No AI Overview, and AI Mode is resting (Google's AI limit): these
+    // companies never got their AI Mode chance, so they are "deferred" -
+    // background.js holds them back, uncounted, until AI Mode is available
+    // again - rather than "missing", which would count a try against them.
+    const deferForAiMode = answered === 0 && !inAiMode && !aiModeAllowed;
     const results = items.map((it, idx) => {
       const block = parsed.blocks.get(idx + 1);
+      if (deferForAiMode) return { itemId: it.itemId, status: "deferred" };
       // No block at all: the AI skipped this company. That is "missing" (try
       // again later), unlike an explicit NONE answer, which is final.
       if (!block || !block.answered) return { itemId: it.itemId, status: "missing" };
@@ -798,7 +810,11 @@
     // AI Mode has no "AI Overview" heading, so an empty AI Mode page counts
     // here too.
     const noAiAnswer = answered === 0 && !hasAiAnswerSign(answerText);
-    chrome.runtime.sendMessage({ type: "RESULT", batchToken, results, noAiAnswer });
+    // answeredBy lets background.js tell an AI Mode answer (AI Mode works
+    // again - reset its cool-down) from an AI Overview one.
+    chrome.runtime.sendMessage({
+      type: "RESULT", batchToken, results, noAiAnswer, answeredBy: inAiMode ? "ai_mode" : "ai_overview",
+    });
   }
 
   // Exposed for the offline parser tests only (see tests/). In the extension
