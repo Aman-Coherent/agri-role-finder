@@ -497,7 +497,32 @@
   // If the AI ignored the COMPANY lines entirely, there's one narrow
   // fallback: exactly as many DESCRIPTION lines as companies are matched in
   // order. Any other count is too ambiguous to pair safely.
-  function parseAnswer(text, expected) {
+  // The reader expects each label on its own line, as the reply format asks:
+  //   COMPANY 2
+  //   DESCRIPTION: ...
+  // But the AI sometimes runs them together - with Description only, AI Mode
+  // writes each company on ONE line ("COMPANY 2 DESCRIPTION: ..."), and every
+  // such company was read as "no answer" although the answer was on screen.
+  // This puts each label back on its own line first.
+  //   - Only from the first real "COMPANY <digit>" on: the copy of the
+  //     question Google may show above the answer (which itself says
+  //     "write DESCRIPTION: NONE ...") is left exactly as it is.
+  //   - Only the UPPER-CASE labels, exactly as the format writes them, so
+  //     ordinary words in a description ("a company 3 times larger", "its
+  //     product description: ...") are never split.
+  const ANSWER_START_RE = /COMPANY\s*#?\s*\d{1,3}\b/;
+  const RUN_TOGETHER_RE =
+    /([^\n])[ \t]*(?=\*{0,2}(?:COMPANY\s*#?\s*\d{1,3}\b|DESCRIPTION\s*\*{0,2}\s*:|ENTITY\s*\*{0,2}\s*:|END\s+OF\s+ANSWERS\b))/g;
+  function splitRunTogetherLabels(text) {
+    const start = text.search(ANSWER_START_RE);
+    if (start < 0) return text;
+    const before = text.slice(0, start);
+    const lineBreak = before && !before.endsWith("\n") ? "\n" : "";
+    return before.replace(/[ \t]+$/, "") + lineBreak + text.slice(start).replace(RUN_TOGETHER_RE, "$1\n");
+  }
+
+  function parseAnswer(rawText, expected) {
+    const text = splitRunTogetherLabels(rawText);
     const markers = [...text.matchAll(MARKER_RE)].map((m) => ({
       num: Number(m[1]),
       start: m.index,

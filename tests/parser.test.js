@@ -158,3 +158,53 @@ test("company numbers above 99 are read (batches have no maximum size)", () => {
   assert.strictEqual(p.blocks.get(100).description, "Company 100.");
   assert.strictEqual(p.blocks.get(101).entities[0].entity, "Poultry");
 });
+
+// --- Labels run together on one line (AI Mode, Description only) ---
+
+test("'COMPANY 2 DESCRIPTION: ...' on ONE line is read (the reported screenshot)", () => {
+  const page = [
+    "AI Mode  All  Forums  Images  Videos  More",
+    "I will list 4 agriculture-sector companies. For EACH one: if a website is given...",
+    "COMPANY 1 DESCRIPTION: NONE",
+    "COMPANY 2 DESCRIPTION: Tianjin Bifrost Bearing Co.,Ltd. is a professional bearing manufacturer located in Tianjin, China.",
+    "COMPANY 3 DESCRIPTION: Tianjin Billion International Trade Co., Ltd. is a manufacturer and exporter established in 1996.",
+    "COMPANY 4 DESCRIPTION: Tianjin Binhai Brilliant International Trade Co., Ltd is an integrated enterprise based in Tianjin. END OF ANSWERS",
+    "Ask anything",
+  ].join("\n");
+  const p = parseAnswer(page, 4);
+  assert.strictEqual(answeredCount(p, 4), 4);
+  assert.strictEqual(p.ended, true);
+  assert.strictEqual(p.blocks.get(1).description, null, "NONE is still NONE");
+  assert.strictEqual(p.blocks.get(2).description, "Tianjin Bifrost Bearing Co.,Ltd. is a professional bearing manufacturer located in Tianjin, China.");
+  assert.strictEqual(p.blocks.get(4).description, "Tianjin Binhai Brilliant International Trade Co., Ltd is an integrated enterprise based in Tianjin.");
+});
+
+test("everything for a company run together on one line is read too", () => {
+  const page = "COMPANY 1 DESCRIPTION: ABC sells seeds. ENTITY: Seeds & biologicals | ROLES: Seed Distributor [Distributor] ENTITY: Fertilizers | ROLES: Fertilizer Dealer / Retailer [Retailer]\nEND OF ANSWERS";
+  const b = parseAnswer(page, 1).blocks.get(1);
+  assert.strictEqual(b.description, "ABC sells seeds.");
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(b.entities)), [
+    { entity: "Seeds & biologicals", roles: ["Seed Distributor [Distributor]"] },
+    { entity: "Fertilizers", roles: ["Fertilizer Dealer / Retailer [Retailer]"] },
+  ]);
+});
+
+test("a company name echoed after the number ('COMPANY 2: Tianjin Bifrost DESCRIPTION: ...') is fine", () => {
+  const p = parseAnswer("COMPANY 1: ABC Ltd DESCRIPTION: ABC makes pumps.\nCOMPANY 2: XYZ DESCRIPTION: XYZ sells feed.", 2);
+  assert.strictEqual(p.blocks.get(1).description, "ABC makes pumps.");
+  assert.strictEqual(p.blocks.get(2).description, "XYZ sells feed.");
+});
+
+test("ordinary words in a description are never split ('the company 3 times larger', 'description: ...')", () => {
+  const page = "COMPANY 1\nDESCRIPTION: ABC is a company 3 times larger than its rivals; its product description: premium seeds.\nEND OF ANSWERS";
+  const b = parseAnswer(page, 1).blocks.get(1);
+  assert.strictEqual(b.description, "ABC is a company 3 times larger than its rivals; its product description: premium seeds.");
+});
+
+test("the echoed question above the answer is left alone", () => {
+  const echo = "If you cannot find reliable information about a company, write DESCRIPTION: NONE for it instead of guessing - never invent what a company does.";
+  const page = `${echo}\nCOMPANY 1 DESCRIPTION: ABC makes pumps.\nEND OF ANSWERS`;
+  const p = parseAnswer(page, 1);
+  assert.strictEqual(p.blocks.get(1).description, "ABC makes pumps.");
+  assert.strictEqual(answeredCount(p, 1), 1);
+});

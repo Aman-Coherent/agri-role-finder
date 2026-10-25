@@ -987,3 +987,20 @@ test("with several tabs waiting on a CAPTCHA, solving one brings the next one to
   assert.ok(h.activated.includes(w1.tabId), "the second CAPTCHA tab is brought forward");
   assert.strictEqual(h.engine().isPaused, true, "still paused for the second one");
 });
+
+test("a Description-only answer written 'COMPANY n DESCRIPTION: ...' on one line ends up Classified (the screenshot, end to end)", async () => {
+  const h = makeHarness();
+  await h.start(await h.create(["A", "B", "C", "D"], { fields: ["description"], batchSize: 4 }));
+  await h.answer((items) =>
+    ["AI Mode  All  Forums  Images"]
+      .concat(items.map((it, i) => (i === 0 ? `COMPANY 1 DESCRIPTION: NONE` : `COMPANY ${i + 1} DESCRIPTION: ${it.company_name} makes bearings.`)))
+      .concat(["Ask anything"])
+      .join("\n")
+  );
+  assert.strictEqual(h.byName("A").status, "not_found", "NONE stays not found");
+  for (const n of ["B", "C", "D"]) {
+    assert.strictEqual(h.byName(n).status, "found", n);
+    assert.strictEqual(h.byName(n).description, `${n} makes bearings.`);
+  }
+  assert.strictEqual(h.project().counts.found, 3);
+});
