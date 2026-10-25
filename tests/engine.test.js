@@ -34,6 +34,8 @@ function makeHarness() {
   // (e.g. a blocked search going straight to its CAPTCHA page).
   let redirect = null;
   let nextTab = 1;
+  let nextWindow = 1000;
+  const windowsCreated = [];
   const fire = (list, ...args) => list.forEach((f) => f(...args));
 
   const chrome = {
@@ -82,7 +84,22 @@ function makeHarness() {
       onUpdated: { addListener: (f) => on.updated.push(f) },
       onRemoved: { addListener: (f) => on.removed.push(f) },
     },
-    windows: { update: async () => {}, remove: async () => {} },
+    windows: {
+      // A worker window: one tab in a new window, like Chrome's windows.create.
+      create: async (opts) => {
+        windowsCreated.push(opts);
+        const t = { id: nextTab++, windowId: nextWindow++, url: opts.url || "about:blank" };
+        tabs.set(t.id, t);
+        return { id: t.windowId, tabs: [{ ...t }] };
+      },
+      update: async () => {},
+      remove: async (windowId) => {
+        for (const [id, t] of [...tabs]) {
+          if (t.windowId === windowId && tabs.delete(id)) setImmediate(() => fire(on.removed, id));
+        }
+      },
+      getLastFocused: async () => ({ left: 0, top: 0, width: 1920, height: 1040 }),
+    },
     scripting: { executeScript: async () => {} },
   };
 
@@ -126,7 +143,7 @@ function makeHarness() {
   };
 
   return {
-    ctx, store, writes, send, engine, project, items, byName, workerTab, tabs, alarms, activated, navigate, navigations,
+    ctx, store, writes, windowsCreated, send, engine, project, items, byName, workerTab, tabs, alarms, activated, navigate, navigations,
     setRedirect(fn) {
       redirect = fn;
     },
@@ -143,7 +160,7 @@ function makeHarness() {
       for (const { n, items } of chunks) store[ARF_STORE.chunkKey(projectId, n)] = structuredClone(items);
       const res = await send({
         type: "CREATE_PROJECT", projectId, name: "Test", total: names.length, chunkCount: chunks.length,
-        batchSize: opts.batchSize || 3, concurrency: 1, delayMinSec: 2, delayMaxSec: 3, fields: opts.fields,
+        batchSize: opts.batchSize || 3, concurrency: opts.concurrency || 1, delayMinSec: 2, delayMaxSec: 3, fields: opts.fields,
       });
       assert.ok(res && res.ok, `project created: ${JSON.stringify(res)}`);
       return res.projectId;
@@ -928,4 +945,45 @@ test("only an answer from AI Mode itself resets AI Mode's rest ladder", async ()
   await h.nextBatch();
   await h.answer(answers(), { answeredBy: "ai_mode" });
   assert.strictEqual(h.engine().aiModeLimitHits, 0);
+});
+
+// --- One window per tab ---
+
+test("each worker gets its own window, tiled side by side over the screen - and Stop closes them", async () => {
+  const h = makeHarness();
+  await h.start(await h.create(Array.from({ length: 20 }, (_, i) => `C${i}`), { concurrency: 4 }));
+  for (let i = 1; i < 4; i++) await h.ctx.processNext(i); // the stagger, without waiting 4s each
+  await settle();
+  const workers = h.engine().workers;
+  assert.strictEqual(new Set(workers.map((w) => w.windowId)).size, 4, "4 different windows");
+  assert.ok(workers.every((w) => w.ownsWindow), "all ours");
+  // A 2 x 2 grid over the 1920 x 1040 screen the run was started from.
+  assert.deepStrictEqual(
+    h.windowsCreated.map((o) => [o.left, o.top, o.width, o.height]).sort((a, b) => a[1] - b[1] || a[0] - b[0]),
+    [[0, 0, 960, 520], [960, 0, 960, 520], [0, 520, 960, 520], [960, 520, 960, 520]]
+  );
+  assert.ok(h.windowsCreated.every((o) => o.focused === true && o.type === "normal"));
+
+  const tabIds = workers.map((w) => w.tabId);
+  await h.send({ type: "STOP" });
+  await settle();
+  assert.ok(tabIds.every((id) => !h.tabs.has(id)), "the worker windows are closed");
+});
+
+test("with several tabs waiting on a CAPTCHA, solving one brings the next one to the front", async () => {
+  const h = makeHarness();
+  await h.start(await h.create(Array.from({ length: 12 }, (_, i) => `C${i}`), { concurrency: 2 }));
+  await h.ctx.processNext(1);
+  await settle();
+  const [w0, w1] = h.engine().workers;
+  const url0 = h.tabs.get(w0.tabId).url;
+  h.navigate(w0.tabId, SORRY);
+  h.navigate(w1.tabId, SORRY);
+  await settle();
+  assert.deepStrictEqual([...h.engine().captchaTabIds].sort(), [w0.tabId, w1.tabId].sort());
+  h.activated.length = 0;
+  h.navigate(w0.tabId, url0); // the first is solved
+  await settle();
+  assert.ok(h.activated.includes(w1.tabId), "the second CAPTCHA tab is brought forward");
+  assert.strictEqual(h.engine().isPaused, true, "still paused for the second one");
 });

@@ -945,27 +945,69 @@ async function ensureWorkerTab(workerIndex) {
     }
     const workers = engine.workers.slice();
 
-    // Plain background tabs in whatever window is already open: never
-    // activated, never focused, so a run doesn't fight you for the foreground
-    // and keeps working with the window minimised or while you're in another
-    // app.
-    //
-    // Chrome does throttle TIMERS in hidden tabs (to ~1/s, then ~1/min once a
-    // tab has been hidden a few minutes), which is why content.js's answer
-    // wait is driven by a MutationObserver rather than a polling loop - DOM
-    // mutations are delivered to hidden tabs normally. REPORT_NOW in
-    // handleWatchdogTimeout covers the remaining case of a tab whose timers
-    // stalled before it ended its own wait.
-    const tab = await chrome.tabs.create({ active: false, url: "about:blank" });
+    // Each worker gets its OWN window, laid out side by side, so its tab is
+    // the visible tab of that window. Chrome does not draw a page nobody can
+    // see - a background tab, or a minimised / fully covered window - so in
+    // a hidden tab Google's AI answer simply doesn't appear until someone
+    // looks at it. With every worker as a background tab of one window, only
+    // the tab on screen made real progress: the others looked like they ran
+    // "one by one", and were judged to have no AI Overview (and sent to AI
+    // Mode) while their overview was waiting to be drawn.
+    const bounds = workerWindowBounds(engine.workerArea, workerIndex, engine.workers.length);
+    const win = await chrome.windows.create({ url: "about:blank", type: "normal", focused: true, ...bounds });
+    const tab = win.tabs && win.tabs[0];
     workers[workerIndex] = {
       ...workers[workerIndex],
       tabId: tab.id,
-      windowId: tab.windowId,
-      ownsWindow: false, // that window is the user's - cleanup closes the tab only
+      windowId: win.id,
+      ownsWindow: true, // ours - Stop / Delete close the whole window
     };
     return { workers };
   });
   return engine.workers[workerIndex].tabId;
+}
+
+// Where worker windows go: a grid over the screen area of the window the
+// run was started from (saved at Start as engine.workerArea - its whole
+// screen if it was maximised). Tiled, not stacked: a window completely
+// covered by another counts as hidden to Chrome, exactly like a background
+// tab. Never smaller than a usable search page.
+const DEFAULT_WORKER_AREA = { left: 0, top: 0, width: 1280, height: 800 };
+function workerWindowBounds(area, index, count) {
+  const a = area && area.width && area.height ? area : DEFAULT_WORKER_AREA;
+  const n = Math.max(count, 1);
+  const cols = Math.ceil(Math.sqrt(n));
+  const rows = Math.ceil(n / cols);
+  const width = Math.max(Math.floor(a.width / cols), 500);
+  const height = Math.max(Math.floor(a.height / rows), 400);
+  return {
+    left: Math.round(a.left + (index % cols) * width),
+    top: Math.round(a.top + Math.floor(index / cols) * height),
+    width,
+    height,
+  };
+}
+
+// The screen area of the window the user is in when a run starts.
+async function currentWindowArea() {
+  try {
+    const w = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
+    if (w && w.width && w.height) return { left: w.left || 0, top: w.top || 0, width: w.width, height: w.height };
+  } catch {
+    // no normal window focused - fall back to the default
+  }
+  return DEFAULT_WORKER_AREA;
+}
+
+// Brings a tab and its window to the front, for a person to deal with.
+async function focusTab(tabId) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    await chrome.tabs.update(tabId, { active: true });
+    await chrome.windows.update(tab.windowId, { focused: true });
+  } catch {
+    // closed meanwhile
+  }
 }
 
 // Closes only what this extension opened: a worker's own window if we created
@@ -1035,7 +1077,7 @@ function watchCommittedUrl(workerIndex, tabId) {
         // No `active: true` here: with several workers running, each already
         // owns its window and is the active tab in it, so forcing activation
         // only starts a focus fight between workers.
-        await chrome.tabs.update(tabId, { url: httpsUrl });
+        await chrome.tabs.update(tabId, { url: httpsUrl }).catch(() => {});
       }
       return false;
     }
@@ -1149,7 +1191,9 @@ async function processNext(workerIndex) {
   );
   // Deliberately no `active: true`: worker tabs stay in the background so the
   // run never steals focus and keeps working while the window is minimised.
-  chrome.tabs.update(tabId, { url });
+  // Not awaited, but guarded: a tab closed in this instant is handled by
+  // handleWorkerTabClosed - it must not also log an error.
+  chrome.tabs.update(tabId, { url }).catch(() => {});
   watchCommittedUrl(workerIndex, tabId);
 }
 
@@ -1381,6 +1425,10 @@ async function handleHumanCleared(workerIndex, tabId) {
   });
   updateBadge(newEngine, project);
   console.warn(`[AgriRoleFinder] worker ${workerIndex}: CAPTCHA/consent cleared in tab ${tabId}` + (resumeAll ? " - resuming the run" : ""));
+  // Several tabs can be challenged at once; only one can be in front. When
+  // one is done, bring the next waiting one forward - otherwise it sits
+  // unseen and the run looks stuck.
+  if (newEngine.captchaTabIds.length) focusTab(newEngine.captchaTabIds[0]);
   // processNext is a no-op for this worker (it still holds its batch), so
   // this only restarts the others.
   if (resumeAll) wakeAllWorkers(newEngine.workers.length);
@@ -1413,7 +1461,11 @@ async function renavigateWorkerTab(workerIndex, batchToken, tabId, url, why) {
     return false;
   }
   console.warn(`[AgriRoleFinder] worker ${workerIndex}: ${why}`);
-  await chrome.tabs.update(tabId, { url });
+  try {
+    await chrome.tabs.update(tabId, { url });
+  } catch {
+    return false; // tab closed meanwhile - handleWorkerTabClosed deals with it
+  }
   return true;
 }
 
@@ -1708,7 +1760,9 @@ async function handleResult(rawMessage, tabId) {
       itemId: r && r.itemId,
       status: r && r.status,
       entities: (r && Array.isArray(r.entities) && r.entities.length) || 0,
-    }))
+    })),
+    // How the page looked when it was read (visible time, AI answer on it?).
+    rawMessage.diag || {}
   );
 
   const claimedIds = new Set(worker.currentItemIds);
@@ -1795,6 +1849,9 @@ async function handleResult(rawMessage, tabId) {
     };
   });
   updateBadge(newEngine, project);
+  // A CAPTCHA tab that just finished, with others still waiting: bring the
+  // next one forward (see handleHumanCleared).
+  if (newEngine.captchaTabIds.length && !newEngine.captchaTabIds.includes(tabId)) focusTab(newEngine.captchaTabIds[0]);
 
   if (resolvingLastCaptcha) {
     // Same as clicking Resume by hand - wake every worker, not just this
@@ -2083,6 +2140,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         }
         const concurrency = clampConcurrency(project.concurrency || 1);
+        const workerArea = await currentWindowArea();
         const started = await mutateEngine((engine) => {
           // Reuse existing workers/tabs if resuming the SAME project with
           // the same concurrency, instead of opening fresh tabs every time.
@@ -2107,6 +2165,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             emptyStreak: 0,
             aiLimitHits: 0,
             resumeAt: null,
+            workerArea,
             workers,
           };
         });

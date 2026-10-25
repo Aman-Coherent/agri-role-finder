@@ -177,6 +177,11 @@ types of the roles in that row, separated by `;`.
   company; skipped companies get their second try in a later batch. Very
   large numbers are fitted automatically to what one Google search link can
   carry (about 85 companies).
+- **Each tab gets its own window**, laid out side by side. **Keep those windows
+  visible**: don't minimise them or cover them completely. Chrome doesn't
+  draw a page nobody can see (a background tab, or a minimised or fully covered
+  window), so Google's answer can't appear there; the extension waits for the
+  page to be visible rather than judging it empty.
 - **Concurrent tabs** (default 1): more is faster but sends more traffic
   to Google, so there's a higher risk of a CAPTCHA and of reaching Google's
   limit for AI answers. **1–2 is recommended**, since AI Mode answers count

@@ -58,12 +58,36 @@
  */
 
 (function () {
+  // Only the tab's main page runs a batch. Inside a sub-frame of Google's page
+  // (an embedded frame with its own /search address) a second copy would see
+  // an empty page, report "no answer" or reload, and its empty report could
+  // win the race against the real one - the engine keeps the first RESULT it
+  // gets for a batch. The manifest no longer injects into sub-frames either;
+  // this guards the other way in (chrome.scripting re-injection).
+  if (typeof window !== "undefined" && window.top && window.top !== window) return;
+
   // background.js re-injects this file after a navigation completes (a
   // declarative content_scripts registration can miss a client-side/soft
   // navigation), so the same page can legitimately get two copies. Only the
   // first one should drive the search.
   if (window.__agriRoleFinderBooted) return;
   window.__agriRoleFinderBooted = true;
+
+  // Messages to background.js that don't wait for an answer. When the page is
+  // about to reload or navigate (the AI Mode click, a reload, Google's own
+  // redirects) the reply channel closes before background.js answers, and an
+  // unguarded send then logs "message port closed" / "Receiving end does not
+  // exist" on the extension's Errors page every time - harmless, but it buries
+  // real errors. If the extension itself was reloaded mid-run the send throws
+  // outright; nothing more can be done from this page then either.
+  function notify(message) {
+    try {
+      const pending = chrome.runtime.sendMessage(message);
+      if (pending && typeof pending.catch === "function") pending.catch(() => {});
+    } catch {
+      // extension context gone
+    }
+  }
 
   // Set to false to silence the diagnostic logs below. They print in the
   // worker tab's OWN console (right-click that tab -> Inspect -> Console) -
@@ -149,6 +173,19 @@
   // a throttled tab even when its timers have effectively stopped, so an
   // answer that did arrive can still be collected rather than written off.
   let nudgeNow = null;
+
+  // Chrome does not draw a page the user can't see - a background tab, or a
+  // window that is minimised or completely covered - so Google's AI answer
+  // doesn't appear on it until it becomes visible. Judging "no AI answer
+  // here" while hidden is judging a page that can't show one: it is how a
+  // tab with an AI Overview on its way got sent to AI Mode, the overview then
+  // appearing the moment someone looked at the tab. So the "nothing came"
+  // rules in waitForAnswer only count time the page was actually visible.
+  function isPageHidden() {
+    return typeof document !== "undefined" && document.visibilityState === "hidden";
+  }
+  // Visible time this page has spent waiting for answers (for diagnostics).
+  let visibleMsTotal = 0;
 
   function isBlockedPage() {
     if (location.pathname.startsWith("/sorry/")) return true;
@@ -542,15 +579,29 @@
   // nothing.
   function waitForAnswer(readyFn, quietMsFn, noAnswerFn, maxMs) {
     return new Promise((resolve) => {
-      const startedAt = Date.now();
       let settled = false;
       let lastLength = -1;
-      let lastChangeAt = Date.now();
       let lastCheckAt = 0;
+      // Visible time only: added up between checks while the page is
+      // visible (see isPageHidden). Silence and "no AI answer yet" are
+      // measured on this clock, so a hidden page is never judged empty.
+      let visibleMs = 0;
+      let visibleAtLastChange = 0;
+      let lastTickAt = Date.now();
+      const tickVisible = () => {
+        const now = Date.now();
+        if (!isPageHidden()) {
+          visibleMs += now - lastTickAt;
+          visibleMsTotal += now - lastTickAt;
+        }
+        lastTickAt = now;
+      };
 
       const finish = (outcome) => {
         if (settled) return;
         settled = true;
+        tickVisible();
+        if (typeof document.removeEventListener === "function") document.removeEventListener("visibilitychange", check);
         observer.disconnect();
         clearInterval(backstop);
         clearTimeout(cap);
@@ -566,12 +617,13 @@
         if (/something went wrong/i.test(text)) return finish("error");
         if (isAiLimited(text)) return finish("ai_limit");
         if (readyFn(text)) return finish("ready");
-        if (Date.now() - startedAt >= NO_AI_ANSWER_MS && noAnswerFn(text)) return finish("no_ai");
+        tickVisible();
+        if (visibleMs >= NO_AI_ANSWER_MS && noAnswerFn(text)) return finish("no_ai");
         if (text.length !== lastLength) {
           lastLength = text.length;
-          lastChangeAt = Date.now();
+          visibleAtLastChange = visibleMs;
         } else if (!isStillGenerating(text)) {
-          if (Date.now() - lastChangeAt >= quietMsFn(text)) return finish("settled");
+          if (visibleMs - visibleAtLastChange >= quietMsFn(text)) return finish("settled");
         }
       };
 
@@ -588,6 +640,11 @@
       });
 
       const backstop = setInterval(check, POLL_MS);
+      // Becoming visible is exactly when a held-back answer gets drawn - look
+      // straight away rather than at the next (possibly throttled) tick.
+      if (typeof document.addEventListener === "function") document.addEventListener("visibilitychange", check);
+      // The overall cap is on real time, so a page that stays hidden for
+      // good still ends its wait.
       const cap = setTimeout(() => finish("timeout"), maxMs);
       nudgeNow = () => finish("nudged");
       check();
@@ -606,7 +663,7 @@
   // page and picks the search back up (GET_CURRENT still hands it the same
   // batch). Either way the search continues normally.
   async function waitForCaptchaSolved(batchToken) {
-    chrome.runtime.sendMessage({ type: "CAPTCHA_DETECTED", batchToken });
+    notify({ type: "CAPTCHA_DETECTED", batchToken });
     return waitFor(() => !isBlockedPage(), CAPTCHA_POLL_TIMEOUT_MS);
   }
 
@@ -624,7 +681,7 @@
       console.error("Agri Role Finder: content script error, reporting no answer instead of hanging", err);
       try {
         if (current && current.batchToken && Array.isArray(current.items)) {
-          chrome.runtime.sendMessage({
+          notify({
             type: "RESULT",
             batchToken: current.batchToken,
             // "missing", not not_found: a script error says nothing about
@@ -643,7 +700,7 @@
   // never cleared, so they land in needs_review.csv for a manual look instead
   // of being mislabelled not_found.
   function reportAllBlocked(items, batchToken) {
-    chrome.runtime.sendMessage({
+    notify({
       type: "RESULT",
       batchToken,
       results: items.map((it) => ({ itemId: it.itemId, status: "blocked" })),
@@ -710,7 +767,7 @@
     if (outcome === "ai_limit" || (outcome !== "ready" && isAiLimited(pageText()))) {
       const where = inAiMode ? "ai_mode" : "results";
       debug(`runBatch: Google's AI request limit reached (${where})`);
-      chrome.runtime.sendMessage({ type: "AI_LIMITED", batchToken, where });
+      notify({ type: "AI_LIMITED", batchToken, where });
       return;
     }
 
@@ -741,7 +798,7 @@
       if (aiModeTab) {
         sessionStorage.setItem(aiModeKey, "1");
         debug(`runBatch: no AI Overview (outcome ${outcome}) for ${n} companies - opening the AI Mode tab`);
-        chrome.runtime.sendMessage({ type: "RETRY_SEARCH", batchToken });
+        notify({ type: "RETRY_SEARCH", batchToken });
         aiModeTab.click();
         // A page load ends this script here; the AI Mode page's own copy
         // runs the AI Mode step. If Google switched without one, carry on.
@@ -763,7 +820,7 @@
         debug(`runBatch: no answer at all (outcome ${outcome}, ${inAiMode ? "AI Mode" : "results page"}) for ${n} companies - reloading once`);
         // Re-arm the watchdog first: a second full wait would otherwise run
         // past the deadline armed for the first one.
-        chrome.runtime.sendMessage({ type: "RETRY_SEARCH", batchToken });
+        notify({ type: "RETRY_SEARCH", batchToken });
         location.reload();
         return; // this script instance is about to be torn down by the reload
       }
@@ -799,6 +856,8 @@
       answeredBy: inAiMode ? "AI Mode" : "AI Overview",
       aiAnswerOnPage: hasAiAnswerSign(answerText),
       aiAnswerFinished: aiAnswerFinished(answerText),
+      visibleSeconds: Math.round(visibleMsTotal / 1000),
+      hiddenNow: isPageHidden(),
       pageTextLength: answerText.length,
       results,
     });
@@ -812,8 +871,11 @@
     const noAiAnswer = answered === 0 && !hasAiAnswerSign(answerText);
     // answeredBy lets background.js tell an AI Mode answer (AI Mode works
     // again - reset its cool-down) from an AI Overview one.
-    chrome.runtime.sendMessage({
+    notify({
       type: "RESULT", batchToken, results, noAiAnswer, answeredBy: inAiMode ? "ai_mode" : "ai_overview",
+      // How the page looked when it was read - so if a batch still goes wrong,
+      // the service worker's log shows whether the page was ever visible.
+      diag: { outcome, visibleMs: Math.round(visibleMsTotal), hiddenNow: isPageHidden(), aiOnPage: hasAiAnswerSign(answerText), aiFinished: aiAnswerFinished(answerText) },
     });
   }
 
