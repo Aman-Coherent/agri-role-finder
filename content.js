@@ -139,6 +139,12 @@
   // and waiting longer only stalls the run. The search is then reloaded once
   // (see runBatch) and, if still nothing, the run moves on.
   const NO_AI_ANSWER_MS = 15000;
+  // The same decision when AI Mode can be asked instead (its tab is on the
+  // page): nothing is lost by moving on early, so a fully loaded page whose
+  // text has settled is left after this much visible time. Any sign of an AI
+  // Overview, even an unfinished one, still gets the full patience below.
+  const GO_TO_AI_MODE_MS = 3000;
+  const GO_TO_AI_MODE_QUIET_MS = 1000;
   // In AI Mode, nothing on the page yet does NOT mean no answer is coming:
   // AI Mode researches first (often 10-40s, with little or no visible text
   // changing) and only then writes. So an empty AI Mode page is given the
@@ -427,6 +433,17 @@
   function isAiLimited(text) {
     return AI_LIMIT_RE.test(text || "");
   }
+  // The same in AI Mode, worded as an offer: "Unlock more AI Mode access. Your
+  // usage limit resets at 21:07 GMT+5:30. Upgrade for higher limits ...". It is a
+  // notice above the chat, so an answer could still follow: it only counts once
+  // nothing has come for USAGE_LIMIT_QUIET_MS. Returns null, or the reset time
+  // as Google writes it ("" if there is none).
+  const USAGE_LIMIT_QUIET_MS = 8000;
+  function usageLimitReset(text) {
+    if (!/\busage limit resets\b|\bUnlock more AI Mode access\b/i.test(text || "")) return null;
+    const at = text.match(/\busage limit resets (?:at|on|in) ([^\n.]{1,40})/i);
+    return at ? at[1].trim() : "";
+  }
 
   // "AI Mode is not currently available on your device or account": Google's
   // page when it won't offer AI Mode on this connection (seen with a VPN in
@@ -684,7 +701,7 @@
   // it is what actually notices the answer arriving. The interval below is
   // only a coarse backstop for the give-up paths, where being late costs
   // nothing.
-  function waitForAnswer(readyFn, quietMsFn, noAnswerFn, maxMs) {
+  function waitForAnswer(readyFn, quietMsFn, noAnswerFn, maxMs, canAskAiModeFn = () => false) {
     return new Promise((resolve) => {
       let settled = false;
       let lastLength = -1;
@@ -736,7 +753,13 @@
           lastLength = text.length;
           visibleAtLastChange = visibleMs;
         } else if (!isStillGenerating(text)) {
-          if (visibleMs - visibleAtLastChange >= quietMsFn(text)) return finish("settled");
+          const quietMs = visibleMs - visibleAtLastChange;
+          if (quietMs >= quietMsFn(text)) return finish("settled");
+          const loaded = document.readyState !== "loading" && document.readyState !== "interactive";
+          if (
+            loaded && visibleMs >= GO_TO_AI_MODE_MS && quietMs >= GO_TO_AI_MODE_QUIET_MS &&
+            noAnswerFn(text) && canAskAiModeFn()
+          ) return finish("no_ai");
         }
       };
 
@@ -858,7 +881,7 @@
       const answered = answeredCount(parseAnswer(text, n), n);
       if (answered === n) return COMPLETE_QUIET_MS;
       if (answered > 0) return PARTIAL_QUIET_MS;
-      if (inAiMode) return AI_MODE_EMPTY_QUIET_MS;
+      if (inAiMode) return usageLimitReset(text) !== null ? USAGE_LIMIT_QUIET_MS : AI_MODE_EMPTY_QUIET_MS;
       // An AI Overview is on the page but hasn't finished: it is loading.
       if (hasAiAnswerSign(text) && !aiAnswerFinished(text)) return AI_OVERVIEW_LOADING_QUIET_MS;
       // No AI Overview at all, or one that finished without our format.
@@ -867,7 +890,8 @@
     const noAnswerFn = inAiMode
       ? isAiUnavailable
       : (text) => !hasAiAnswerSign(text) && answeredCount(parseAnswer(text, n), n) === 0;
-    let outcome = await waitForAnswer(readyFn, quietMsFn, noAnswerFn, waitMs);
+    const canAskAiModeFn = () => !inAiMode && aiModeAllowed && !!findAiModeTab();
+    let outcome = await waitForAnswer(readyFn, quietMsFn, noAnswerFn, waitMs, canAskAiModeFn);
 
     // A CAPTCHA that appeared mid-wait: hand it to a human, then give the
     // answer another full wait if it clears, rather than throwing the batch
@@ -891,13 +915,20 @@
         reportAllBlocked(items, batchToken);
         return;
       }
-      outcome = await waitForAnswer(readyFn, quietMsFn, noAnswerFn, waitMs);
+      outcome = await waitForAnswer(readyFn, quietMsFn, noAnswerFn, waitMs, canAskAiModeFn);
     }
 
     expandCollapsedAnswer();
     const answerText = bestAnswerText(n);
     const parsed = parseAnswer(answerText, n);
     const answered = answeredCount(parsed, n);
+
+    const resetsAt = answered === 0 && inAiMode ? usageLimitReset(answerText) : null;
+    if (resetsAt !== null) {
+      debug(`runBatch: AI Mode's usage limit is reached (resets at ${resetsAt || "?"})`);
+      notify({ type: "AI_LIMITED", batchToken, where: "ai_mode", resetsAt });
+      return;
+    }
 
     if (answered === 0 && inAiMode && isAiUnavailable(answerText)) {
       debug("runBatch: Google says AI Mode is not available here");

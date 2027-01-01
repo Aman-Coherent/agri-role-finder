@@ -275,6 +275,72 @@ test("ordinary text mentioning limits is not mistaken for Google's AI limit", ()
   assert.strictEqual(api.isAiLimited("DESCRIPTION: The company sells speed limit signs and AI-based request routing."), false);
 });
 
+// --- "Your usage limit resets at 21:07" ---
+
+const USAGE_LIMIT = "I will list 3 agriculture-sector companies...\nUnlock more AI Mode access\nYour usage limit resets at 21:07 GMT+5:30. Upgrade for higher limits and greater access to advanced models.\nUpgrade\nAsk anything";
+
+test("AI Mode's usage limit (the screenshot): reported as a limit with its reset time, no reload, no missed try", async () => {
+  const clock = makeClock();
+  const page = { text: NO_RESULTS_PAGE };
+  page.aiModeTab = { onClick: () => (page.text = USAGE_LIMIT) };
+  const loaded = loadPage(clock, page, new Map());
+  loaded.api.runBatch(ITEMS, "b_1");
+  await clock.advance(20000);
+  const told = loaded.sent.find((m) => m.type === "AI_LIMITED");
+  assert.ok(told, "the engine is told");
+  assert.strictEqual(told.where, "ai_mode");
+  assert.strictEqual(told.resetsAt, "21:07 GMT+5:30");
+  assert.strictEqual(loaded.reloads.count, 0);
+  assert.strictEqual(loaded.sent.some((m) => m.type === "RESULT"), false);
+});
+
+test("if AI Mode answers in spite of that notice, the answer is used", async () => {
+  const clock = makeClock();
+  const page = { text: NO_RESULTS_PAGE };
+  page.aiModeTab = {
+    onClick() {
+      page.text = USAGE_LIMIT;
+      clock.setTimeout(() => (page.text = `${USAGE_LIMIT}\n${AI_MODE_ANSWER}`), 6000);
+    },
+  };
+  const loaded = loadPage(clock, page, new Map());
+  await runUntilDone(clock, loaded, 60);
+  assert.ok(loaded.sent.some((m) => m.type === "RESULT"));
+  assert.strictEqual(loaded.sent.some((m) => m.type === "AI_LIMITED"), false);
+});
+
+// --- Straight to AI Mode ---
+
+// Seconds until the AI Mode tab is clicked, or null within 14s.
+async function secondsToAiMode(page, steps = [], opts = {}) {
+  const clock = makeClock();
+  const start = clock.now();
+  let at = null;
+  page.aiModeTab = { onClick: () => (at = at === null ? (clock.now() - start) / 1000 : at) };
+  for (const [ms, fn] of steps) clock.setTimeout(fn, ms);
+  loadPage(clock, page, new Map()).api.runBatch(ITEMS, "b_1", opts);
+  for (let i = 0; i < 28 && at === null; i++) await clock.advance(500);
+  return at;
+}
+
+test("no AI Overview but an AI Mode tab (the screenshot): AI Mode is opened after about 3 seconds", async () => {
+  const at = await secondsToAiMode({ text: NO_RESULTS_PAGE });
+  assert.ok(at >= 3 && at <= 4, `after ${at}s`);
+});
+
+test("an AI Overview heading that shows up within those seconds is waited for", async () => {
+  const page = { text: NO_RESULTS_PAGE };
+  assert.strictEqual(await secondsToAiMode(page, [[2500, () => (page.text += "\nAI Overview")]]), null);
+});
+
+test("a page still drawing its text is not left at 3 seconds; AI Mode resting is respected; nor is a hidden page judged", async () => {
+  const page = { text: NO_RESULTS_PAGE };
+  const at = await secondsToAiMode(page, [2000, 2600, 3200, 3800, 4400].map((ms) => [ms, () => (page.text += "\nmore")]));
+  assert.ok(at >= 5 && at <= 6.5, `after ${at}s`);
+  assert.strictEqual(await secondsToAiMode({ text: NO_RESULTS_PAGE }, [], { aiModeAllowed: false }), null);
+  assert.strictEqual(await secondsToAiMode({ text: NO_RESULTS_PAGE, hidden: true }), null);
+});
+
 // --- No AI answers at this location ---
 
 test("'AI Mode is not currently available' (the screenshot) is reported within seconds, without a reload", async () => {

@@ -701,8 +701,8 @@ test("Google's AI limit pauses the run, gives the batch back untouched, and resu
 
   assert.strictEqual(h.engine().isPaused, true);
   assert.strictEqual(h.engine().pauseKind, "ai_limit");
-  assert.match(h.engine().pauseReason, /limit for AI answers.*resumes by itself at .* \(in 5 min\)/);
-  assert.strictEqual(h.alarms.get("arf-ai-cooldown").delayInMinutes, 5);
+  assert.match(h.engine().pauseReason, /limit for AI answers.*tries again by itself every 30 seconds/);
+  assert.strictEqual(h.alarms.get("arf-ai-cooldown").delayInMinutes, 0.5);
   for (const n of ["A", "B", "C"]) {
     assert.strictEqual(h.byName(n).status, "pending", n);
     assert.strictEqual(h.byName(n).attempts, 0, `${n}: no try counted`);
@@ -715,7 +715,7 @@ test("Google's AI limit pauses the run, gives the batch back untouched, and resu
   assert.strictEqual(h.engine().aiLimitHits, 0, "a real answer resets the cool-down ladder");
 });
 
-test("hitting the limit again straight after waits longer each time: 5, 10, 20, 40, then 60 min", async () => {
+test("hitting the limit again straight after waits the same 30 seconds every time", async () => {
   const h = makeHarness();
   await h.start(await h.create(Array.from({ length: 6 }, (_, i) => `C${i}`)));
   const waits = [];
@@ -724,7 +724,7 @@ test("hitting the limit again straight after waits longer each time: 5, 10, 20, 
     waits.push(h.alarms.get("arf-ai-cooldown").delayInMinutes);
     await fireCooldown(h);
   }
-  assert.deepStrictEqual(waits, [5, 10, 20, 40, 60, 60]);
+  assert.deepStrictEqual(waits, [0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
 });
 
 test("a second tab hitting the same limit during the pause doesn't restart or lengthen the cool-down", async () => {
@@ -882,7 +882,8 @@ test("the AI limit in AI Mode does NOT pause the run - AI Mode rests, the batch 
   await hitLimit(h, "ai_mode");
 
   assert.strictEqual(h.engine().isPaused, false, "the run is not paused");
-  assert.ok(h.engine().aiModeBlockedUntil >= before + 5 * 60000, "AI Mode rests 5 minutes");
+  const rest = h.engine().aiModeBlockedUntil - before;
+  assert.ok(rest >= 30000 && rest < 31000, `AI Mode rests 30 seconds (${rest} ms)`);
   assert.strictEqual(h.alarms.has("arf-ai-cooldown"), false, "no pause timer");
   for (const n of ["A", "B", "C"]) {
     assert.strictEqual(h.byName(n).status, "pending", n);
@@ -938,13 +939,13 @@ test("when only companies waiting for AI Mode are left, the run waits for them i
   assert.strictEqual(current.aiModeAllowed, true, "AI Mode may be used again");
 });
 
-test("AI Mode's rest grows 5, 10, 20... if it is hit again right after; another tab hitting it mid-rest doesn't lengthen it", async () => {
+test("AI Mode's rest stays 30 seconds if it is hit again right after; another tab hitting it mid-rest doesn't lengthen it", async () => {
   const h = makeHarness();
   await h.start(await h.create(Array.from({ length: 30 }, (_, i) => `C${i}`)));
   const t0 = Date.now();
   await hitLimit(h, "ai_mode");
   const firstUntil = h.engine().aiModeBlockedUntil;
-  assert.ok(firstUntil - t0 >= 5 * 60000 && firstUntil - t0 < 6 * 60000);
+  assert.ok(firstUntil - t0 >= 30000 && firstUntil - t0 < 31000);
 
   await h.nextBatch();
   await hitLimit(h, "ai_mode"); // still resting: same end time, not a second hit
@@ -955,7 +956,7 @@ test("AI Mode's rest grows 5, 10, 20... if it is hit again right after; another 
   await h.nextBatch();
   const t1 = Date.now();
   await hitLimit(h, "ai_mode"); // hit again straight away
-  assert.ok(h.engine().aiModeBlockedUntil - t1 >= 10 * 60000, "second rest is 10 minutes");
+  assert.ok(h.engine().aiModeBlockedUntil - t1 < 31000, "not longer the second time");
   assert.strictEqual(h.engine().aiModeLimitHits, 2);
 });
 
@@ -968,6 +969,61 @@ test("only an answer from AI Mode itself resets AI Mode's rest ladder", async ()
   await h.nextBatch();
   await h.answer(answers(), { answeredBy: "ai_mode" });
   assert.strictEqual(h.engine().aiModeLimitHits, 0);
+});
+
+test("companies that waited for AI Mode come after the ones not searched yet", async () => {
+  const h = makeHarness();
+  const pid = await h.create(["A", "B", "C", "D", "E", "F", "G"]);
+  await h.start(pid);
+  await hitLimit(h, "ai_mode");
+  await h.ctx.mutateEngine(() => ({ aiModeBlockedUntil: Date.now() - 1 }));
+  const key = ARF_STORE.chunkKey(pid, 0);
+  // A's wait is over; B's is an old version's, an hour away: both are due.
+  h.store[key] = h.store[key].map((it) => (it.notBefore ? { ...it, notBefore: Date.now() + (it.company_name === "B" ? 3600000 : -1) } : it));
+  const order = [];
+  for (let i = 0; i < 3; i++) {
+    await h.nextBatch();
+    order.push(...(await h.answer(answers())));
+  }
+  assert.deepStrictEqual(order, ["D", "E", "F", "G", "A", "B", "C"]);
+});
+
+test("after a limit one tab at a time tries AI Mode; once it answers, all may", async () => {
+  const h = makeHarness();
+  h.net.fast = true;
+  await h.start(await h.create(Array.from({ length: 12 }, (_, i) => `C${i}`), { concurrency: 3 }));
+  await later();
+  await h.ctx.mutateEngine(() => ({ aiModeLimitHits: 1, aiModeBlockedUntil: Date.now() - 1 }));
+  const ask = async (i) => {
+    const id = h.engine().workers[i].tabId;
+    return h.send({ type: "GET_CURRENT" }, { tab: { id, url: h.tabs.get(id).url } });
+  };
+  assert.strictEqual((await ask(1)).aiModeAllowed, true);
+  assert.strictEqual((await ask(0)).aiModeAllowed, false);
+  assert.strictEqual((await ask(2)).aiModeAllowed, false);
+  assert.strictEqual((await ask(1)).aiModeAllowed, true, "the same tab, now on the AI Mode page");
+  const cur = await ask(1);
+  const id = h.engine().workers[1].tabId;
+  await h.send({ type: "RESULT", batchToken: cur.batchToken, answeredBy: "ai_mode",
+    results: cur.items.map((it) => ({ itemId: it.itemId, status: "not_found" })) }, { tab: { id, url: h.tabs.get(id).url } });
+  await settle();
+  assert.strictEqual((await ask(0)).aiModeAllowed, true);
+  assert.strictEqual((await ask(2)).aiModeAllowed, true);
+});
+
+test("the reset time Google names is kept for the popup, and forgotten once AI Mode answers", async () => {
+  const h = makeHarness();
+  await h.start(await h.create(["A", "B", "C", "D", "E", "F"]));
+  const tab = h.workerTab();
+  const sender = { tab: { id: tab.id, url: tab.url } };
+  const { batchToken } = await h.send({ type: "GET_CURRENT" }, sender);
+  await h.send({ type: "AI_LIMITED", batchToken, where: "ai_mode", resetsAt: "21:07 GMT+5:30" }, sender);
+  await settle();
+  assert.strictEqual(h.engine().aiModeResetsAt, "21:07 GMT+5:30");
+  assert.strictEqual(h.byName("A").attempts, 0);
+  await h.nextBatch();
+  await h.answer(answers(), { answeredBy: "ai_mode" });
+  assert.strictEqual(h.engine().aiModeResetsAt, null);
 });
 
 // --- One window per tab ---
@@ -1101,7 +1157,7 @@ test("with the internet down the run stays paused, uses up no tries, and resumes
   assert.deepStrictEqual(await h.answer(answers()), ["A", "B", "C"]);
 });
 
-test("after a Chrome restart the run continues by itself, but not before an AI-limit cool-down is over", async () => {
+test("after a Chrome restart the run continues by itself, also out of an AI-limit rest", async () => {
   const h = makeHarness();
   await h.start(await h.create(["A", "B", "C"]));
   await h.restartChrome();
@@ -1109,7 +1165,7 @@ test("after a Chrome restart the run continues by itself, but not before an AI-l
   await h.waitOutPause();
   await hitLimit(h);
   await h.restartChrome();
-  assert.strictEqual(waitMin(h), 5);
+  assert.strictEqual(waitMin(h), 1);
   await h.waitOutPause();
   assert.deepStrictEqual(await h.answer(answers()), ["A", "B", "C"]);
 });
@@ -1243,56 +1299,91 @@ test("a block page with no CAPTCHA on it is not waited on: short rest, new tab, 
 const IP_CHANGED = "1.2.3.4 \u2260 5.6.7.8";
 const later = (ms = 300) => new Promise((r) => setTimeout(r, ms));
 
-test("IP changed during Google's check: the search is opened again in the same tab, without a rest", async () => {
+test("IP changed during Google's check: that tab is closed and the same search opens in a new one, without a rest", async () => {
   const h = makeHarness();
-  h.net.fast = true;
-  await h.start(await h.create(["A", "B", "C"]));
-  const tab = h.workerTab().id;
-  const before = h.navigations.filter((u) => u.startsWith(SEARCH)).length;
-  const oldToken = h.engine().workers[0].batchToken;
+  await h.start(await h.create(["A", "B", "C", "D", "E"]));
+  const old = h.workerTab().id;
+  const query = h.workerTab().url;
   h.net.deadBlockPage = IP_CHANGED;
-  h.navigate(tab, SORRY);
-  await later();
-  assert.notStrictEqual(h.engine().workers[0].batchToken, oldToken, "a new id, so the tab may use AI Mode again");
-  assert.strictEqual(h.navigations.filter((u) => u.startsWith(SEARCH)).length, before + 1);
+  h.navigate(old, SORRY);
+  await settle();
   assert.strictEqual(h.engine().isPaused, false);
   assert.strictEqual(h.engine().captchaPauses || 0, 0);
-  assert.strictEqual(h.workerTab().id, tab);
-  assert.strictEqual(h.byName("A").attempts, 0);
+  h.net.deadBlockPage = false;
+  h.store.arfEngine.workers[0].openAfter = 0;
+  await h.nextBatch();
+  assert.ok(!h.tabs.has(old), "the blocked tab is closed");
+  assert.notStrictEqual(h.workerTab().id, old);
+  assert.strictEqual(h.workerTab().url, query, "the same search");
+  assert.strictEqual(h.byName("A").attempts || 0, 0);
   assert.deepStrictEqual(await h.answer(answers()), ["A", "B", "C"]);
 });
 
-test("IP page again after every refresh: 2 refreshes, then the normal rest naming both addresses", async () => {
+test("IP page again and again: never a rest, a growing gap of 30 seconds at most, which an answer resets", async () => {
   const h = makeHarness();
-  h.net.fast = true;
-  await h.start(await h.create(["A", "B", "C"]));
-  h.net.deadBlockPage = IP_CHANGED;
-  for (let i = 0; i < 3; i++) {
-    assert.strictEqual(h.engine().isPaused, false, `block ${i + 1}`);
+  await h.start(await h.create(["A", "B", "C", "D", "E", "F"]));
+  const block = async () => {
+    h.net.deadBlockPage = IP_CHANGED;
     h.navigate(h.workerTab().id, SORRY);
-    await later();
-  }
-  assert.strictEqual(h.engine().pauseKind, "captcha_giveup");
-  assert.match(h.engine().pauseReason, /1\.2\.3\.4 \u2260 5\.6\.7\.8/);
-  assert.strictEqual(waitMin(h), 1);
+    await settle();
+    h.net.deadBlockPage = false;
+    assert.strictEqual(h.engine().isPaused, false);
+    const gap = Math.round((h.engine().workers[0].openAfter - Date.now()) / 1000);
+    const opened = h.navigations.length;
+    await h.nextBatch();
+    assert.strictEqual(h.navigations.length, opened, "not before the gap is over");
+    assert.ok(h.alarms.has("arf-next-0"), "but it has a time to go on");
+    h.store.arfEngine.workers[0].openAfter = 0;
+    await h.nextBatch();
+    assert.strictEqual(h.navigations.length, opened + 1);
+    return gap;
+  };
+  const gaps = [];
+  for (let i = 0; i < 6; i++) gaps.push(await block());
+  assert.deepStrictEqual(gaps, [1, 3, 10, 30, 30, 30]);
+  assert.strictEqual(h.byName("A").attempts || 0, 0);
+  await h.answer(answers());
+  await h.nextBatch();
+  assert.strictEqual(await block(), 1);
 });
 
-test("IP page, then a real CAPTCHA after the refresh: that one is waited for, not refreshed", async () => {
+test("IP page, then a real CAPTCHA in the new tab: that one is waited for", async () => {
   const h = makeHarness();
-  h.net.fast = true;
   await h.start(await h.create(["A", "B", "C"]));
   h.net.deadBlockPage = IP_CHANGED;
   h.navigate(h.workerTab().id, SORRY);
-  await later();
+  await settle();
   h.net.deadBlockPage = false;
-  const before = h.navigations.length;
+  h.store.arfEngine.workers[0].openAfter = 0;
+  await h.nextBatch();
   h.navigate(h.workerTab().id, SORRY);
-  await later();
+  await settle();
   assert.strictEqual(h.engine().pauseKind, "captcha");
-  assert.strictEqual(h.navigations.length, before + 1, "only the block itself");
 });
 
-test("four tabs with the IP page: each is refreshed and the run goes on", async () => {
+test("one tab with the IP page while another shows a CAPTCHA: the run still waits for the CAPTCHA, then both go on", async () => {
+  const h = makeHarness();
+  h.net.fast = true;
+  await h.start(await h.create(["A", "B", "C", "D", "E", "F"], { concurrency: 2 }));
+  await later();
+  const [one, two] = h.engine().workers.map((w) => w.tabId);
+  h.navigate(one, SORRY);
+  await settle();
+  h.net.deadBlockPage = IP_CHANGED;
+  h.navigate(two, SORRY);
+  await settle();
+  assert.strictEqual(h.engine().pauseKind, "captcha");
+  assert.deepStrictEqual(h.engine().captchaTabIds, [one]);
+  h.net.deadBlockPage = false;
+  h.store.arfEngine.workers[1].openAfter = 0;
+  h.navigate(one, SEARCH + "x");
+  await later();
+  assert.strictEqual(h.engine().isPaused, false);
+  assert.ok(!h.tabs.has(two), "the IP-page tab is replaced");
+  assert.ok(h.engine().workers.every((w) => w.currentItemIds.length === 3));
+});
+
+test("four tabs with the IP page: each is replaced and the run goes on", async () => {
   const h = makeHarness();
   h.net.fast = true;
   await h.start(await h.create(Array.from({ length: 12 }, (_, i) => `C${i}`), { concurrency: 4 }));
@@ -1300,10 +1391,14 @@ test("four tabs with the IP page: each is refreshed and the run goes on", async 
   const ids = h.engine().workers.map((w) => w.tabId);
   h.net.deadBlockPage = IP_CHANGED;
   for (const id of ids) h.navigate(id, SORRY);
-  await later(600);
+  await later();
   assert.strictEqual(h.engine().isPaused, false);
-  assert.deepStrictEqual(h.engine().workers.map((w) => w.tabId), ids);
-  assert.ok(ids.every((id) => h.tabs.get(id).url.startsWith(SEARCH)));
+  h.net.deadBlockPage = false;
+  h.store.arfEngine.workers.forEach((w) => (w.openAfter = 0));
+  await h.nextBatch();
+  assert.ok(ids.every((id) => !h.tabs.has(id)), "all four are closed");
+  assert.strictEqual(h.tabs.size, 4);
+  assert.strictEqual(new Set(h.engine().workers.flatMap((w) => w.currentItemIds)).size, 12, "every company is searched again, none twice");
 });
 
 test("a search page that hangs while loading is opened again, twice at most; one that loaded is not", async () => {
@@ -1336,6 +1431,11 @@ test("Google moves the search to google.com.hk: no waiting, no tries, looks agai
   for (const min of [1, 2, 5, 5]) {
     h.navigate(h.workerTab().id, HK);
     await settle();
+    assert.strictEqual(h.engine().isPaused, false, "first asks Google to stay on google.com");
+    assert.strictEqual(h.navigations.at(-2), "https://www.google.com/ncr");
+    assert.ok(h.workerTab().url.startsWith(SEARCH), "then searches again");
+    h.navigate(h.workerTab().id, HK);
+    await settle();
     assert.strictEqual(h.engine().pauseKind, "ai_unavailable");
     assert.match(h.engine().pauseReason, /google\.com\.hk.*continues by itself/);
     assert.strictEqual(waitMin(h), min);
@@ -1352,8 +1452,10 @@ test("four tabs on google.com.hk are one pause, and every batch is given back", 
   h.net.fast = true;
   await h.start(await h.create(Array.from({ length: 12 }, (_, i) => `C${i}`), { concurrency: 4 }));
   await later();
-  for (const w of h.engine().workers) h.navigate(w.tabId, HK);
-  await later();
+  for (let i = 0; i < 2; i++) {
+    for (const w of h.engine().workers) h.navigate(w.tabId, HK);
+    await later();
+  }
   assert.strictEqual(waitMin(h), 1);
   assert.strictEqual(h.engine().unavailablePauses, 1);
   assert.ok(h.engine().workers.every((w) => !w.currentItemIds.length));
@@ -1367,8 +1469,38 @@ test("a CAPTCHA solved onto google.com.hk doesn't leave the run waiting for the 
   await settle();
   h.navigate(h.workerTab().id, HK);
   await settle();
-  assert.strictEqual(h.engine().pauseKind, "ai_unavailable");
+  assert.strictEqual(h.engine().isPaused, false);
+  assert.ok(h.workerTab().url.startsWith(SEARCH), "searched again on google.com");
   assert.deepStrictEqual(h.engine().captchaTabIds, []);
+});
+
+test("moved to google.com.hk, then google.com/ncr works: the same companies are answered, no pause", async () => {
+  const h = makeHarness();
+  await h.start(await h.create(["A", "B", "C"]));
+  h.navigate(h.workerTab().id, HK);
+  await settle();
+  assert.deepStrictEqual(await h.answer(answers()), ["A", "B", "C"]);
+  assert.strictEqual(h.engine().unavailablePauses || 0, 0);
+});
+
+test("one tab gets an answer while the run rests for lack of AI answers: the run goes on at once", async () => {
+  const h = makeHarness();
+  h.net.fast = true;
+  await h.start(await h.create(Array.from({ length: 9 }, (_, i) => `C${i}`), { concurrency: 2 }));
+  await later();
+  const [a, b] = h.engine().workers;
+  for (let i = 0; i < 2; i++) {
+    h.navigate(b.tabId, HK);
+    await later();
+  }
+  assert.strictEqual(h.engine().pauseKind, "ai_unavailable");
+  const sender = { tab: { id: a.tabId, url: h.tabs.get(a.tabId).url } };
+  const cur = await h.send({ type: "GET_CURRENT" }, sender);
+  await h.send({ type: "RESULT", batchToken: cur.batchToken, answeredBy: "ai_overview",
+    results: cur.items.map((it) => ({ itemId: it.itemId, status: "not_found" })) }, sender);
+  await later();
+  assert.strictEqual(h.engine().isPaused, false);
+  assert.ok(h.engine().workers.every((w) => w.currentItemIds.length), "both tabs are searching again");
 });
 
 test("'AI Mode is not available' pauses at once; a page with no AI sign only the second time in a row", async () => {
@@ -1393,7 +1525,7 @@ test("'AI Mode is not available' pauses at once; a page with no AI sign only the
   }
 });
 
-test("Stop while an IP refresh is due: nothing is opened", async () => {
+test("Stop while a new tab is due after the IP page: nothing is opened", async () => {
   const h = makeHarness();
   await h.start(await h.create(["A"]));
   h.net.deadBlockPage = IP_CHANGED;

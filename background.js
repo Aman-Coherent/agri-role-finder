@@ -128,11 +128,11 @@ const EMPTY_STREAK_LIMIT = 4;
 //     with AI Overviews;
 //   - on the results page (AI Overviews limited too): the whole run pauses
 //     for the cool-down, since no search could answer anything.
-// The first wait is short - Google only says "a little while" - and each hit
-// in a row doubles it, so a limit that hasn't lifted isn't asked about every
-// few minutes; back to the first once answers come through again.
+// The rest is always the same, short one. It doesn't make Google's limit lift
+// sooner, so to ask no more than needed only one tab at a time tries AI Mode
+// until it answers again - see mayUseAiMode.
 const AI_LIMIT_ALARM = "arf-ai-cooldown";
-const AI_LIMIT_COOLDOWNS_MIN = [5, 10, 20, 40, 60];
+const AI_LIMIT_REST_MS = 30 * 1000;
 // No pause waits for a click: each one has a time (engine.resumeAt) at which
 // the run carries on by itself, so it can be left overnight. Waits get longer
 // while the same trouble keeps coming back, and start over once a search is
@@ -221,6 +221,7 @@ const DEFAULT_ENGINE = {
   captchaCounted: false,
   aiModeLimitHits: 0,
   aiModeBlockedUntil: null,
+  aiModeResetsAt: null, // when Google says AI Mode's limit lifts - text, only shown
   // tabIds of workers currently sitting on an unsolved CAPTCHA or consent
   // page - non-empty implies isPaused. See markNeedsHuman.
   captchaTabIds: [],
@@ -423,23 +424,31 @@ function updateMeta(pid, mutate) {
 // find the last few. Companies waiting for AI Mode to come back (notBefore in
 // the future) are skipped too; `nextAt` is the earliest of those, so a run
 // with nothing else left waits for them instead of ending.
+//
+// Companies that already waited once come after all the others. The wait is
+// short, so in file order the same few would be searched over and over while
+// AI Mode is limited, and the rest of the list would never get its turn.
 async function findPending(meta, excludeIds, limit) {
   const picked = [];
+  const waited = [];
   let nextAt = null;
   const now = Date.now();
   for (let n = 0; n < meta.chunkCount && picked.length < limit; n++) {
     if (!meta.chunkCounts[n] || !meta.chunkCounts[n].pending) continue;
     for (const it of await readChunk(meta.id, n)) {
       if (it.status !== "pending" || excludeIds.has(it.id)) continue;
-      if (it.notBefore && it.notBefore > now) {
-        nextAt = nextAt === null ? it.notBefore : Math.min(nextAt, it.notBefore);
+      if (it.notBefore) {
+        // A longer wait than there is now was saved by an older version.
+        if (it.notBefore > now && it.notBefore <= now + AI_LIMIT_REST_MS) {
+          nextAt = nextAt === null ? it.notBefore : Math.min(nextAt, it.notBefore);
+        } else if (waited.length < limit) waited.push(it);
         continue;
       }
       picked.push(it);
       if (picked.length >= limit) break;
     }
   }
-  return { picked, nextAt };
+  return { picked: [...picked, ...waited].slice(0, limit), nextAt };
 }
 
 // Registers a project whose pieces the popup has already written (see
@@ -1161,6 +1170,11 @@ async function processNext(workerIndex) {
   const snapshot = await getEngine();
   if (!snapshot.isRunning || snapshot.isPaused || !snapshot.activeProjectId) return;
   if (!snapshot.workers[workerIndex] || (snapshot.workers[workerIndex].currentItemIds || []).length) return;
+  const gap = (snapshot.workers[workerIndex].openAfter || 0) - Date.now(); // see searchInNewTab
+  if (gap > 0) {
+    scheduleNext(workerIndex, gap);
+    return;
+  }
 
   const project = await getMeta(snapshot.activeProjectId);
   if (!project) {
@@ -1216,7 +1230,8 @@ async function processNext(workerIndex) {
       searchUrl,
       renavigations: 0,
       loadRetries: 0,
-      ipRefreshes: 0,
+      stayTried: false, // STAY_ON_COM_URL - see leaveCountrySite
+      stayPending: false,
       nudged: false, // one REPORT_NOW nudge is allowed per batch
     };
     return { workers };
@@ -1687,7 +1702,8 @@ async function handleCaptchaDetected(rawMessage, tabId) {
 // handleWorkerTabUrl missed. Returns whether it did.
 //
 // `newSearch`: the batch's search starts over after a CAPTCHA, so it gets a new
-// batch id and may use AI Mode again - see refreshAfterIpChange.
+// batch id and may use AI Mode again - the tab remembers by id
+// that AI Mode and the reload were already used (content.js, runBatch).
 async function renavigateWorkerTab(workerIndex, batchToken, tabId, url, why, newSearch = false) {
   let allowed = false;
   await mutateEngine((e) => {
@@ -1788,44 +1804,45 @@ async function checkBlockPage(tabId) {
 }
 
 // The IP address changed during Google's check, so that page is about an
-// address no longer in use: open the batch's search again in the same tab
-// instead of resting the whole run. Only for that page, and only a few times
-// per batch - if Google still blocks the search, it is a real block and the
-// run rests as usual. The gaps give the new connection time to settle.
-// Returns false when the refreshes are used up.
-const IP_REFRESH_MS = [3000, 10000];
-async function refreshAfterIpChange(workerIndex, batchToken, tabId, giveUp) {
-  const worker = (await getEngine()).workers[workerIndex];
-  const used = (worker && worker.ipRefreshes) || 0;
-  const delay = IP_REFRESH_MS[used];
-  if (!delay) return false;
-  setTimeout(async () => {
-    let url = null;
-    let resting = false;
-    await mutateEngine((e) => {
-      const w = e.workers[workerIndex];
-      if (!e.isRunning || !w || w.batchToken !== batchToken || !e.captchaTabIds.includes(tabId)) return {};
-      if ((w.ipRefreshes || 0) !== used) return {}; // this page was already refreshed
-      if (e.pauseKind !== "captcha") {
-        resting = true; // another tab was really blocked meanwhile - rest with it
-        return {};
-      }
-      url = w.searchUrl;
-      const workers = e.workers.slice();
-      // A new batch id, because this is a new search: the tab remembers by id
-      // that AI Mode and the reload were already used (content.js, runBatch).
-      // With the old id a search blocked on its way into AI Mode would never
-      // try AI Mode again, just wait on a page without an answer.
-      workers[workerIndex] = { ...w, ipRefreshes: used + 1, batchToken: newBatchToken(), nudged: false };
-      return { workers };
-    });
-    if (resting) return giveUp();
-    if (!url) return;
-    console.warn(`[AgriRoleFinder] worker ${workerIndex}: the IP address changed during Google's check - opening the search again`);
-    // Arriving on the search page ends the pause: see handleHumanCleared.
-    chrome.tabs.update(tabId, { url }).catch(() => {});
-  }, delay);
-  return true;
+// address no longer in use. Nobody can solve it and resting doesn't help: the
+// tab is closed, its companies go back in the queue (no try counted) and this
+// worker searches them again in a new tab. Only this worker waits, and only for
+// the gap below; the other tabs carry on. The gap grows while the page keeps
+// coming back, so that one tab can't send Google search after search, and
+// starts over with the next answer. A real CAPTCHA is never skipped this way:
+// see readBlockPage.
+const IP_RETRY_MS = [1000, 3000, 10000, 30000];
+async function searchInNewTab(workerIndex, batchToken, tabId, ipChange) {
+  let delay = null;
+  let resumeAll = false;
+  const newEngine = await mutateEngine((e) => {
+    const w = e.workers[workerIndex];
+    if (!e.isRunning || !w || w.batchToken !== batchToken || w.tabId !== tabId) return {};
+    const blocks = (w.ipBlocks || 0) + 1;
+    delay = IP_RETRY_MS[Math.min(blocks, IP_RETRY_MS.length) - 1];
+    const workers = e.workers.slice();
+    // freshTab: the next search opens a new window and closes this one.
+    workers[workerIndex] = {
+      ...w, currentItemIds: [], batchToken: null, searchUrl: null, freshTab: true,
+      ipBlocks: blocks, openAfter: Date.now() + delay,
+    };
+    const captchaTabIds = e.captchaTabIds.filter((id) => id !== tabId);
+    const humanKinds = { ...(e.humanKinds || {}) };
+    delete humanKinds[tabId];
+    const patch = { workers, captchaTabIds, humanKinds };
+    if (!e.isPaused || e.pauseKind !== "captcha") return patch;
+    // Another tab still shows a CAPTCHA: the run goes on waiting for that one.
+    if (captchaTabIds.length) return { ...patch, pauseReason: buildCaptchaPauseReason(captchaTabIds, { ...e, humanKinds }) };
+    resumeAll = true;
+    return { ...patch, captchaCounted: false, isPaused: false, pauseKind: null, pauseReason: null };
+  });
+  if (delay === null) return; // stopped, or this page was already dealt with
+  disarmWatchdog(workerIndex);
+  console.warn(`[AgriRoleFinder] worker ${workerIndex}: the IP address changed during Google's check (${ipChange}) - searching again in a new tab`);
+  const project = await getMeta(newEngine.activeProjectId);
+  if (project) updateBadge(newEngine, project);
+  if (resumeAll) await wakeAfterPause(newEngine);
+  if (!newEngine.isPaused) scheduleNext(workerIndex, delay);
 }
 
 // Whether the tab shows Chrome's own "This site can't be reached" page. The
@@ -1920,8 +1937,24 @@ async function handleWorkerTabUrl(tabId, url, isUrlChange) {
   if (!(worker.currentItemIds || []).length) return;
   const waiting = engine.captchaTabIds.includes(tabId);
 
+  // Back from STAY_ON_COM_URL, wherever it ended up: now the search itself.
+  if (worker.stayPending && !isUrlChange && !isGoogleSearchUrl(url) && !isSorryUrl(url) && !isConsentUrl(url)) {
+    let searchUrl = null;
+    await mutateEngine((e) => {
+      const w = e.workers[workerIndex];
+      if (!e.isRunning || !w || w.batchToken !== worker.batchToken || !w.stayPending) return {};
+      searchUrl = w.searchUrl;
+      const workers = e.workers.slice();
+      workers[workerIndex] = { ...w, stayPending: false };
+      return { workers };
+    });
+    if (searchUrl) chrome.tabs.update(tabId, { url: searchUrl }).catch(() => {});
+    return;
+  }
+
   const site = countrySiteOf(url);
   if (site) {
+    if (await leaveCountrySite(workerIndex, worker.batchToken, tabId, site)) return;
     await handleAiUnavailable({ batchToken: worker.batchToken, where: "site", site }, tabId);
     return;
   }
@@ -1949,18 +1982,14 @@ async function handleWorkerTabUrl(tabId, url, isUrlChange) {
     } else if (!isUrlChange) {
       const dead = await checkBlockPage(tabId);
       if (!dead) return;
-      const ipChange = typeof dead === "string" ? dead : null;
-      const giveUp = async () => {
-        const now = await getEngine();
-        if (!now.workers[workerIndex] || now.workers[workerIndex].batchToken !== worker.batchToken) return;
-        disarmWatchdog(workerIndex);
-        await handleWatchdogTimeout(
-          workerIndex,
-          "Google blocked a search without offering a CAPTCHA to solve" + (ipChange ? ` (the IP address changed: ${ipChange})` : "")
-        );
-      };
-      if (ipChange && (await refreshAfterIpChange(workerIndex, worker.batchToken, tabId, giveUp))) return;
-      await giveUp();
+      if (typeof dead === "string") {
+        await searchInNewTab(workerIndex, worker.batchToken, tabId, dead);
+        return;
+      }
+      const now = await getEngine();
+      if (!now.workers[workerIndex] || now.workers[workerIndex].batchToken !== worker.batchToken) return;
+      disarmWatchdog(workerIndex);
+      await handleWatchdogTimeout(workerIndex, "Google blocked a search without offering a CAPTCHA to solve");
     }
     return;
   }
@@ -2043,12 +2072,11 @@ async function handleRetrySearch(rawMessage, tabId) {
   armWatchdog(workerIndex, computeWatchdogMs(worker.currentItemIds.length));
 }
 
-function aiLimitPauseReason(resumeAt, minutes) {
-  const at = new Date(resumeAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+function aiLimitPauseReason() {
   return (
     `Google's limit for AI answers has been reached, even for AI Overviews on the normal results ` +
     `page ("You've reached the request limit for AI responses"), so no search can be answered. ` +
-    `The run is paused and resumes by itself at ${at} (in ${minutes} min) - the companies being ` +
+    `The run is paused and tries again by itself every 30 seconds - the companies being ` +
     `searched were not counted as tried. Fewer concurrent tabs (1-2) makes this happen less often. ` +
     `Click Resume to try sooner.`
   );
@@ -2060,7 +2088,7 @@ function aiLimitPauseReason(resumeAt, minutes) {
 //   - this batch goes back in the queue untouched (its companies stay
 //     pending, no try counted - nothing was wrong with them);
 //   - the whole run pauses, and a cool-down alarm resumes it by itself
-//     (5, 10, 20, 40, then 60 min if the limit is hit again in a row);
+//     after AI_LIMIT_REST_MS;
 //   - another tab hitting the same limit during the pause only gives its
 //     batch back - the cool-down isn't restarted or lengthened.
 // Nothing here tries to get round the limit; it waits it out.
@@ -2076,12 +2104,12 @@ async function handleAiLimited(rawMessage, tabId) {
   disarmWatchdog(workerIndex);
 
   if (rawMessage.where === "ai_mode") {
-    await restAiMode(workerIndex, worker);
+    await restAiMode(workerIndex, worker, sanitizeFreeText(rawMessage.resetsAt, 40) || null);
     return;
   }
 
   const token = worker.batchToken;
-  let cooldownMin = null;
+  let started = false;
   const next = await mutateEngine((e) => {
     const workers = e.workers.slice();
     if (workers[workerIndex] && workers[workerIndex].batchToken === token) {
@@ -2089,16 +2117,16 @@ async function handleAiLimited(rawMessage, tabId) {
     }
     if (!e.isRunning || (e.isPaused && e.pauseKind === "ai_limit")) return { workers };
     const hits = (e.aiLimitHits || 0) + 1;
-    cooldownMin = AI_LIMIT_COOLDOWNS_MIN[Math.min(hits, AI_LIMIT_COOLDOWNS_MIN.length) - 1];
-    const resumeAt = Date.now() + cooldownMin * 60000;
+    started = true;
+    const resumeAt = Date.now() + AI_LIMIT_REST_MS;
     return {
       workers, aiLimitHits: hits, resumeAt,
-      isPaused: true, pauseKind: "ai_limit", pauseReason: aiLimitPauseReason(resumeAt, cooldownMin),
+      isPaused: true, pauseKind: "ai_limit", pauseReason: aiLimitPauseReason(),
     };
   });
-  if (cooldownMin) {
-    chrome.alarms.create(AI_LIMIT_ALARM, { delayInMinutes: cooldownMin });
-    console.warn(`[AgriRoleFinder] Google's AI request limit reached - run paused for ${cooldownMin} min`);
+  if (started) {
+    chrome.alarms.create(AI_LIMIT_ALARM, { delayInMinutes: AI_LIMIT_REST_MS / 60000 });
+    console.warn("[AgriRoleFinder] Google's AI request limit reached - run paused for 30 seconds");
   }
   updateBadge(next, await getMeta(next.activeProjectId));
 }
@@ -2161,6 +2189,52 @@ async function handleAiUnavailable(rawMessage, tabId) {
   if (project && next.isRunning && !next.isPaused) scheduleNext(workerIndex, randomDelayMs(project));
 }
 
+// Google's own "no country redirect" address: it remembers in this browser to
+// stay on google.com, where you are signed in (the country sites are separate
+// and signed out) and where content.js can read the answer.
+const STAY_ON_COM_URL = "https://www.google.com/ncr";
+
+// Google moved a search to a country site: ask it once per batch to stay on
+// google.com and search again there. Returns false if that was already tried,
+// or the run is paused - then handleAiUnavailable takes over.
+async function leaveCountrySite(workerIndex, batchToken, tabId, site) {
+  if ((await getEngine()).captchaTabIds.includes(tabId)) await handleHumanCleared(workerIndex, tabId);
+  let next = null;
+  await mutateEngine((e) => {
+    const w = e.workers[workerIndex];
+    if (!e.isRunning || e.isPaused || !w || w.batchToken !== batchToken || w.stayTried) return {};
+    // A new batch id for a new search - see renavigateWorkerTab.
+    next = { ...w, stayTried: true, stayPending: true, batchToken: newBatchToken(), nudged: false };
+    const workers = e.workers.slice();
+    workers[workerIndex] = next;
+    return { workers };
+  });
+  if (!next) return false;
+  console.warn(`[AgriRoleFinder] worker ${workerIndex}: Google moved the search to ${site} - asking it to stay on google.com`);
+  armWatchdog(workerIndex, computeWatchdogMs(next.currentItemIds.length));
+  chrome.tabs.update(tabId, { url: STAY_ON_COM_URL }).catch(() => {});
+  watchForStalledLoad(workerIndex, tabId, next.searchUrl);
+  return true;
+}
+
+// Whether this tab may ask AI Mode if its results page has no AI Overview. Not
+// during a rest. After one, until AI Mode has answered again (which resets
+// aiModeLimitHits), one batch at a time finds out whether the limit has lifted;
+// the others' companies wait, uncounted, instead of all running into it.
+async function mayUseAiMode(workerIndex) {
+  let allowed = false;
+  await mutateEngine((e) => {
+    const isTesting = (w) => !!w.batchToken && w.aiModeTest === w.batchToken;
+    if (e.aiModeBlockedUntil > Date.now()) return {};
+    allowed = !e.aiModeLimitHits || !e.workers.some((w, i) => i !== workerIndex && isTesting(w));
+    if (!allowed || !e.aiModeLimitHits) return {};
+    const workers = e.workers.slice();
+    workers[workerIndex] = { ...workers[workerIndex], aiModeTest: workers[workerIndex].batchToken };
+    return { workers };
+  });
+  return allowed;
+}
+
 function aiModeRestNotice(until) {
   const at = new Date(until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   return at;
@@ -2168,28 +2242,27 @@ function aiModeRestNotice(until) {
 
 // Google's AI limit, hit in AI Mode. The run does NOT pause: AI Overviews on
 // the normal results page keep working, so the run carries on with them and
-// only AI Mode rests - 5, 10, 20, 40, then 60 min for hits in a row, reset
-// once AI Mode answers again; another tab hitting it during the rest doesn't
+// only AI Mode rests, AI_LIMIT_REST_MS each time; another tab hitting it during the rest doesn't
 // lengthen it. This batch already had no AI Overview, so its companies wait
 // for AI Mode (notBefore), uncounted - as do those of any later batch with no
 // AI Overview during the rest (content.js reports them "deferred"). Nothing
 // tries to get round the limit.
-async function restAiMode(workerIndex, worker) {
+async function restAiMode(workerIndex, worker, resetsAt = null) {
   const token = worker.batchToken;
   let until = null;
-  let minutes = null;
+  let started = false;
   await mutateEngine((e) => {
     if (e.aiModeBlockedUntil > Date.now()) {
       until = e.aiModeBlockedUntil;
       return {};
     }
     const hits = (e.aiModeLimitHits || 0) + 1;
-    minutes = AI_LIMIT_COOLDOWNS_MIN[Math.min(hits, AI_LIMIT_COOLDOWNS_MIN.length) - 1];
-    until = Date.now() + minutes * 60000;
-    return { aiModeLimitHits: hits, aiModeBlockedUntil: until };
+    started = true;
+    until = Date.now() + AI_LIMIT_REST_MS;
+    return { aiModeLimitHits: hits, aiModeBlockedUntil: until, aiModeResetsAt: resetsAt };
   });
-  if (minutes) {
-    console.warn(`[AgriRoleFinder] Google's AI limit reached in AI Mode - AI Mode rests ${minutes} min (until ${aiModeRestNotice(until)}); the run carries on with AI Overviews`);
+  if (started) {
+    console.warn(`[AgriRoleFinder] Google's AI limit reached in AI Mode - AI Mode rests 30 seconds (until ${aiModeRestNotice(until)}); the run carries on with AI Overviews`);
   }
   // Hold the batch back BEFORE freeing the worker, so another worker can't
   // claim these companies in between.
@@ -2277,7 +2350,7 @@ async function handleResult(rawMessage, tabId) {
       if (entry.status === "deferred") {
         // No AI Overview, and AI Mode is resting: wait for AI Mode, no try
         // counted. Still pending; claiming skips it until then.
-        item.notBefore = engine.aiModeBlockedUntil > Date.now() ? engine.aiModeBlockedUntil : Date.now() + 5 * 60000;
+        item.notBefore = engine.aiModeBlockedUntil > Date.now() ? engine.aiModeBlockedUntil : Date.now() + AI_LIMIT_REST_MS;
         continue;
       }
       item.status = entry.status; // "found" | "not_found" | "blocked"
@@ -2312,6 +2385,7 @@ async function handleResult(rawMessage, tabId) {
     if (workers[workerIndex] && workers[workerIndex].batchToken === claimedBatchToken) {
       workers[workerIndex] = {
         ...workers[workerIndex], currentItemIds: [], batchToken: null, searchUrl: null, freshTab: anyBlocked,
+        ...(anyAnswered ? { ipBlocks: 0 } : {}),
       };
     }
     const neutral = anyBlocked || (!anyAnswered && rawMessage.noAiAnswer === true);
@@ -2321,7 +2395,7 @@ async function handleResult(rawMessage, tabId) {
       // the shortest cool-down. For AI Mode's own cool-down, only an answer
       // from AI Mode itself proves it works again.
       ...(anyAnswered ? { aiLimitHits: 0 } : {}),
-      ...(anyAnswered && rawMessage.answeredBy === "ai_mode" ? { aiModeLimitHits: 0 } : {}),
+      ...(anyAnswered && rawMessage.answeredBy === "ai_mode" ? { aiModeLimitHits: 0, aiModeResetsAt: null } : {}),
     };
     const wasCaptchaTab = e.captchaTabIds.includes(tabId);
     if (!wasCaptchaTab) return { workers, ...streak };
@@ -2353,6 +2427,13 @@ async function handleResult(rawMessage, tabId) {
     // one, since their scheduled alarms already fired-and-no-opped while
     // paused (see the "RESUME" message handler below for the same pattern).
     await wakeAfterPause(newEngine);
+    return;
+  }
+
+  // An answer came in while the run rests because Google gave none: it does
+  // again, so there is nothing left to wait for.
+  if (anyAnswered && newEngine.isPaused && newEngine.pauseKind === "ai_unavailable") {
+    await resumeRun(newEngine.resumeAt);
     return;
   }
 
@@ -2399,10 +2480,11 @@ async function resetAfterRestart(reason, closeOldTabs) {
   if (!before.activeProjectId || (!before.isRunning && !before.isPaused)) return;
   clearAllWorkerAlarms(before.workers.length);
   chrome.alarms.clear(AI_LIMIT_ALARM);
-  const resumeAt = Math.max(Date.now() + RESTART_RESUME_MS, before.resumeAt || 0);
+  const resumeAt = Math.max(Date.now() + RESTART_RESUME_MS, (before.pauseKind !== "ai_limit" && before.resumeAt) || 0);
   const after = await mutateEngine((e) => ({
     isRunning: true,
     isPaused: true,
+    aiModeBlockedUntil: Math.min(e.aiModeBlockedUntil || 0, Date.now() + AI_LIMIT_REST_MS) || null,
     pauseKind: "manual",
     pauseReason: `${reason} It continues by itself at ${clockTime(resumeAt)}, where it left off. Click Resume to continue sooner.`,
     resumeAt,
@@ -2521,7 +2603,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 question: worker.searchUrl ? new URL(worker.searchUrl).searchParams.get("q") : "",
                 // False while AI Mode is resting after Google's AI limit was
                 // hit there - see handleAiLimited.
-                aiModeAllowed: !(engine.aiModeBlockedUntil > Date.now()),
+                aiModeAllowed: await mayUseAiMode(workerIndex),
                 // Only what content.js needs to report back: the question
                 // itself is already in the page's URL.
                 items: items.map((item) => ({

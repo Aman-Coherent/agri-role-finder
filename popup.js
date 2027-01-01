@@ -395,12 +395,13 @@ async function refresh() {
   // AI Mode resting after Google's AI limit was hit there: the run carries
   // on with AI Overviews, so this is a notice, not a pause.
   const aiModeNotice = document.getElementById("aiModeNotice");
-  if (isSelectedTheActiveOne && engine.isRunning && engine.aiModeBlockedUntil > Date.now()) {
-    const at = new Date(engine.aiModeBlockedUntil).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (isSelectedTheActiveOne && engine.isRunning && (engine.aiModeBlockedUntil > Date.now() || engine.aiModeResetsAt)) {
     aiModeNotice.style.display = "block";
     aiModeNotice.textContent =
-      `Google's AI limit was reached in AI Mode, so AI Mode is resting until ${at}. The run carries on ` +
-      `with AI Overviews; companies that need AI Mode wait and are searched again after that.`;
+      `Google's AI limit was reached in AI Mode. ` +
+      (engine.aiModeResetsAt ? `Google says it resets at ${engine.aiModeResetsAt}. ` : "") +
+      `One tab tries AI Mode again every 30 seconds or so. The run carries on ` +
+      `with AI Overviews; companies that need AI Mode wait and are searched again after the others.`;
   } else {
     aiModeNotice.style.display = "none";
   }

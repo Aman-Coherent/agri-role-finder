@@ -40,7 +40,7 @@ test("the AI Overview drawn the moment the tab becomes visible is read - the rep
   assert.deepStrictEqual(result.results.map((r) => r.status), ["found", "found", "found"]);
 });
 
-test("once visible, a page with no AI Overview still moves on to AI Mode after 15 visible seconds", async () => {
+test("once visible, a page with no AI Overview still moves on to AI Mode after about 3 visible seconds", async () => {
   const clock = makeClock();
   const page = { text: NO_OVERVIEW, hidden: true, clicks: 0 };
   page.aiModeTab = { onClick: () => page.clicks++ };
@@ -48,10 +48,10 @@ test("once visible, a page with no AI Overview still moves on to AI Mode after 1
   loaded.api.runBatch(ITEMS, "b_1");
   await clock.advance(40000);
   setHidden(page, false);
-  await clock.advance(10000);
-  assert.strictEqual(page.clicks, 0, "10 visible seconds: still waiting");
+  await clock.advance(2000);
+  assert.strictEqual(page.clicks, 0, "2 visible seconds: still waiting");
   await clock.advance(7000);
-  assert.strictEqual(page.clicks, 1, "after 15 visible seconds: AI Mode");
+  assert.strictEqual(page.clicks, 1, "after about 3 visible seconds: AI Mode");
 });
 
 test("a page that stays hidden for good still ends its wait at the overall limit (a run can't hang)", async () => {
