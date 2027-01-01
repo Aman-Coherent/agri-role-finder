@@ -162,7 +162,7 @@
   // How long this script itself will keep polling a CAPTCHA page waiting
   // for a human to clear it, before giving up and reporting "blocked" on
   // its own. Deliberately much longer than background.js's own
-  // CAPTCHA_WATCHDOG_MS (10 min) - that alarm-based watchdog is the real
+  // CAPTCHA_WATCHDOG_MS (2 min) - that alarm-based watchdog is the real
   // backstop; this is only a last-resort safety net for the rare case that
   // alarm doesn't fire (e.g. the tab was closed and reopened by hand).
   const CAPTCHA_POLL_TIMEOUT_MS = 20 * 60 * 1000;
@@ -187,8 +187,81 @@
   // Visible time this page has spent waiting for answers (for diagnostics).
   let visibleMsTotal = 0;
 
+  // --- "Continue with this search?" ---
+  //
+  // Google AI Mode sometimes shows a box quoting the question and asking you
+  // to confirm it ("Malicious queries could result in unsafe or harmful
+  // actions" - "No, thank you" / "Yes, continue"). It protects people from
+  // links that carry somebody else's question. Here the question is this
+  // extension's own, which you started, so it is confirmed for you - but ONLY
+  // when everything the box quotes is found in the question that was sent
+  // (quotesOwnQuestion). Anything else, or a box a plain click doesn't close,
+  // is left for a person: after CONFIRM_GIVE_UP_MS it counts as a blocked page.
+  const CONFIRM_SETTLE_MS = 700; // between scrolling it to the end and clicking
+  const CONFIRM_CLICK_GAP_MS = 3000;
+  const MAX_CONFIRM_CLICKS = 3;
+  const CONFIRM_GIVE_UP_MS = 20000;
+  let ownQuestion = "";
+  let confirmSeenAt = null;
+  let confirmClicks = 0;
+  let confirmClickedAt = 0;
+
+  function quotesOwnQuestion(boxText, question) {
+    const flat = (s) => String(s || "").replace(/[\u201C\u201D]/g, '"').replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, "");
+    const quoted = flat(boxText).match(/"(.*)"/);
+    if (!quoted) return false;
+    const text = quoted[1].replace(/(\u2026|\.{3})$/, ""); // cut short by Google
+    return text.length >= 40 && flat(question).includes(text);
+  }
+
+  // The box and its "Yes, continue" button, or null.
+  function findConfirmBox() {
+    if (!document.body || !/yes, continue/i.test(document.body.innerText || "")) return null;
+    for (const button of document.querySelectorAll("button, [role='button']")) {
+      if (!/^yes, continue$/i.test((button.innerText || "").replace(/\s+/g, " ").trim())) continue;
+      for (let box = button.parentElement; box && box !== document.body; box = box.parentElement) {
+        const text = box.innerText || "";
+        if (/no, thank you/i.test(text) && /["\u201C]/.test(text)) return { box, button };
+      }
+    }
+    return null;
+  }
+
+  // Called on every look at the page. True while the box is being dealt with,
+  // when the page behind it must not be judged.
+  function handleConfirmBox() {
+    const found = findConfirmBox();
+    if (!found) {
+      confirmSeenAt = null;
+      return false;
+    }
+    const now = Date.now();
+    if (confirmSeenAt === null) {
+      confirmSeenAt = now;
+      debug("Google asks to confirm the question", quotesOwnQuestion(found.box.innerText, ownQuestion) ? "- it is ours" : "- NOT recognised as ours, leaving it");
+    }
+    if (!quotesOwnQuestion(found.box.innerText, ownQuestion)) return true;
+    // "Scroll to the bottom to acknowledge": the button may only work then.
+    for (const el of [found.box, ...found.box.querySelectorAll("*")]) {
+      if (el.scrollHeight > el.clientHeight + 1) el.scrollTop = el.scrollHeight;
+    }
+    const { button } = found;
+    if (now - confirmSeenAt < CONFIRM_SETTLE_MS || now - confirmClickedAt < CONFIRM_CLICK_GAP_MS) return true;
+    if (confirmClicks >= MAX_CONFIRM_CLICKS || button.disabled || button.getAttribute("aria-disabled") === "true") return true;
+    confirmClicks++;
+    confirmClickedAt = now;
+    debug("confirming our own question");
+    button.click();
+    return true;
+  }
+
+  function isConfirmBoxStuck() {
+    return confirmSeenAt !== null && Date.now() - confirmSeenAt >= CONFIRM_GIVE_UP_MS && !!findConfirmBox();
+  }
+
   function isBlockedPage() {
     if (location.pathname.startsWith("/sorry/")) return true;
+    if (isConfirmBoxStuck()) return true;
     const bodyText = pageText().toLowerCase();
     return (
       bodyText.includes("unusual traffic") ||
@@ -353,6 +426,15 @@
   const AI_LIMIT_RE = /\b(reached|hit|exceeded)\s+(?:the|your)\s+(?:daily\s+)?(?:request\s+)?limit\s+for\s+AI\b|\brequest\s+limit\s+for\s+AI\s+(?:responses|answers|mode)\b/i;
   function isAiLimited(text) {
     return AI_LIMIT_RE.test(text || "");
+  }
+
+  // "AI Mode is not currently available on your device or account": Google's
+  // page when it won't offer AI Mode on this connection (seen with a VPN in
+  // Hong Kong, although Google lists that as supported). Says nothing about the companies. Only looked for
+  // on the AI Mode page, so a company's text can't trigger it.
+  const AI_UNAVAILABLE_RE = /\bAI Mode (?:is not|isn['\u2019]t) (?:currently )?available\b/i;
+  function isAiUnavailable(text) {
+    return AI_UNAVAILABLE_RE.test(text || "");
   }
 
   // --- Parsing the answer ---
@@ -637,13 +719,19 @@
       const check = () => {
         if (settled) return;
         if (isBlockedPage()) return finish("blocked");
+        if (handleConfirmBox()) {
+          // Time behind the box isn't time the answer had to appear.
+          lastTickAt = Date.now();
+          visibleAtLastChange = visibleMs;
+          return;
+        }
         expandCollapsedAnswer();
         const text = pageText();
         if (/something went wrong/i.test(text)) return finish("error");
         if (isAiLimited(text)) return finish("ai_limit");
         if (readyFn(text)) return finish("ready");
         tickVisible();
-        if (visibleMs >= NO_AI_ANSWER_MS && noAnswerFn(text)) return finish("no_ai");
+        if (noAnswerFn === isAiUnavailable ? noAnswerFn(text) : visibleMs >= NO_AI_ANSWER_MS && noAnswerFn(text)) return finish("no_ai");
         if (text.length !== lastLength) {
           lastLength = text.length;
           visibleAtLastChange = visibleMs;
@@ -734,6 +822,7 @@
 
   async function runInner(current) {
     const { batchToken, items } = current;
+    ownQuestion = current.question || "";
 
     // Checked synchronously rather than by polling: this runs in a hidden
     // background tab whose timers Chrome throttles, so a short poll here
@@ -776,7 +865,7 @@
       return ANSWER_QUIET_MS;
     };
     const noAnswerFn = inAiMode
-      ? () => false
+      ? isAiUnavailable
       : (text) => !hasAiAnswerSign(text) && answeredCount(parseAnswer(text, n), n) === 0;
     let outcome = await waitForAnswer(readyFn, quietMsFn, noAnswerFn, waitMs);
 
@@ -809,6 +898,12 @@
     const answerText = bestAnswerText(n);
     const parsed = parseAnswer(answerText, n);
     const answered = answeredCount(parsed, n);
+
+    if (answered === 0 && inAiMode && isAiUnavailable(answerText)) {
+      debug("runBatch: Google says AI Mode is not available here");
+      notify({ type: "AI_UNAVAILABLE", batchToken, where: "ai_mode" });
+      return;
+    }
 
     // Nothing at all came back on the normal results page: ask AI Mode, by
     // clicking its tab - once per batch. The engine is told first, so its
@@ -848,6 +943,13 @@
         notify({ type: "RETRY_SEARCH", batchToken });
         location.reload();
         return; // this script instance is about to be torn down by the reload
+      }
+      // Neither an AI Overview nor an AI Mode tab, twice: probably no AI answers
+      // are offered here at all. background.js decides (handleAiUnavailable).
+      if (!inAiMode && aiModeAllowed && !hasAiAnswerSign(answerText) && !/\bAI Mode\b/.test(answerText) && !findAiModeTab()) {
+        debug("runBatch: no AI Overview and no AI Mode tab on the page");
+        notify({ type: "AI_UNAVAILABLE", batchToken, where: "no_tab" });
+        return;
       }
       debug(`runBatch: retry also came back empty - reporting ${n} missing and moving on`);
     }
@@ -907,7 +1009,7 @@
   // Exposed for the offline parser tests only (see tests/). In the extension
   // this script is never loaded as a module, so this branch never runs.
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { parseAnswer, parseBlock, answeredCount, waitForAnswer, isStillGenerating, hasAiAnswerSign, aiAnswerFinished, isAiLimited, findAiModeTab, runBatch };
+    module.exports = { parseAnswer, parseBlock, answeredCount, waitForAnswer, isStillGenerating, hasAiAnswerSign, aiAnswerFinished, isAiLimited, isAiUnavailable, findAiModeTab, runBatch, quotesOwnQuestion };
     return;
   }
 

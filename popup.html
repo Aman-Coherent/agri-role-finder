@@ -98,13 +98,14 @@
     comes back with no answer at all it is reloaded once. A company that
     still gets no answer goes back in the queue once, with different
     companies, before it is recorded as not found. If several searches in a
-    row get no answer at all, the run pauses so you can check.
+    row get no answer at all, the run pauses and tries again by itself later.
   </div>
   <div class="hint">
     <b>CAPTCHA:</b> the run pauses and the tab comes to the front. Solve it
-    there and the run continues by itself. If it isn't solved within 10
-    minutes those companies are marked blocked; <b>Resume</b> searches them
-    again. If Chrome restarts mid-run, the run pauses - click Resume.
+    there and the run continues by itself. If it isn't solved within 2
+    minutes the run rests, then searches those companies again by itself.
+    <b>No pause needs a click</b>: the message shows when the run continues,
+    and <b>Resume</b> only makes it sooner. Overnight, don't lock the screen.
   </div>
   <div class="hint">
     <b>Concurrent tabs</b> run that many batches at the same time, so 4 tabs

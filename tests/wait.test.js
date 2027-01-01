@@ -275,6 +275,41 @@ test("ordinary text mentioning limits is not mistaken for Google's AI limit", ()
   assert.strictEqual(api.isAiLimited("DESCRIPTION: The company sells speed limit signs and AI-based request routing."), false);
 });
 
+// --- No AI answers at this location ---
+
+test("'AI Mode is not currently available' (the screenshot) is reported within seconds, without a reload", async () => {
+  const clock = makeClock();
+  const page = { text: NO_RESULTS_PAGE };
+  let clickedAt = null;
+  page.aiModeTab = {
+    onClick() {
+      clickedAt = clock.now();
+      page.text = "All Forums Images Videos More\nMeet AI Mode\nAI Mode is not currently available on your device or account\nLearn more";
+    },
+  };
+  const loaded = loadPage(clock, page, new Map());
+  loaded.api.runBatch(ITEMS, "b_1");
+  for (let s = 0; s < 60 && !loaded.sent.some((m) => m.type === "AI_UNAVAILABLE"); s++) await clock.advance(1000);
+  assert.strictEqual(loaded.sent.find((m) => m.type === "AI_UNAVAILABLE").where, "ai_mode");
+  assert.ok(clock.now() - clickedAt <= 6000);
+  assert.strictEqual(loaded.reloads.count, 0);
+  assert.strictEqual(loaded.sent.some((m) => m.type === "RESULT"), false);
+});
+
+test("a results page with no AI Overview and no AI Mode tab: one reload, then 'no_tab' is reported", async () => {
+  const clock = makeClock();
+  const session = new Map();
+  const page = { text: "All Forums Images Videos Web News Books More Tools\nNo results found for I will list 3 agriculture-sector companies." };
+  const first = loadPage(clock, page, session);
+  await runUntilDone(clock, first, 60);
+  assert.strictEqual(first.reloads.count, 1);
+  const second = loadPage(clock, page, session);
+  second.api.runBatch(ITEMS, "b_1");
+  await clock.advance(20000);
+  assert.strictEqual(second.sent.find((m) => m.type === "AI_UNAVAILABLE").where, "no_tab");
+  assert.strictEqual(second.sent.some((m) => m.type === "RESULT"), false);
+});
+
 // --- An AI Overview that is still loading ---
 
 const OVERVIEW_ANSWER = `AI Overview\n` + [1, 2, 3]

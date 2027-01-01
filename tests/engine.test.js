@@ -58,6 +58,7 @@ function makeHarness() {
     alarms: {
       create: (name, o) => alarms.set(name, o),
       clear: (name) => alarms.delete(name),
+      get: async (name) => alarms.get(name),
       onAlarm: { addListener: (f) => (on.alarm = f) },
     },
     action: { setBadgeText() {}, setBadgeBackgroundColor() {} },
@@ -69,7 +70,7 @@ function makeHarness() {
       },
       get: async (id) => {
         if (!tabs.has(id)) throw new Error("no tab");
-        return { ...tabs.get(id), status: "complete" };
+        return { ...tabs.get(id), status: "complete", ...(net.hangs ? { pendingUrl: SEARCH } : {}) };
       },
       update: async (id, p) => {
         if (!tabs.has(id)) throw new Error("no tab");
@@ -100,7 +101,13 @@ function makeHarness() {
       },
       getLastFocused: async () => ({ left: 0, top: 0, width: 1920, height: 1040 }),
     },
-    scripting: { executeScript: async () => {} },
+    scripting: {
+      executeScript: async () => {
+        if (net.frozen) return new Promise(() => {}); // a message box is open in the tab
+        if (net.errorPage) throw new Error("Frame with ID 0 is showing error page"); // Chrome's own wording
+        return [{ result: net.deadBlockPage }];
+      },
+    },
   };
 
   // What Chrome does when a tab navigates: the URL change, then "complete".
@@ -114,14 +121,19 @@ function makeHarness() {
     });
   }
 
+  const net = { online: true, errorPage: false, fast: false, deadBlockPage: false, frozen: false };
   const unrefTimeout = (fn, ms) => {
-    const t = setTimeout(fn, ms);
+    const t = setTimeout(fn, net.fast ? 1 : ms);
     if (t.unref) t.unref();
     return t;
   };
   const ctx = vm.createContext({
     console: { log() {}, warn() {}, error() {} },
-    setTimeout: unrefTimeout, clearTimeout, URL, URLSearchParams, structuredClone, chrome,
+    setTimeout: unrefTimeout, clearTimeout, URL, URLSearchParams, structuredClone, chrome, AbortSignal,
+    fetch: async () => {
+      if (!net.online) throw new TypeError("Failed to fetch");
+      return {};
+    },
   });
   ctx.globalThis = ctx;
   ctx.importScripts = (...files) => files.forEach((f) => vm.runInContext(fs.readFileSync(path.join(ROOT, f), "utf8"), ctx));
@@ -143,7 +155,7 @@ function makeHarness() {
   };
 
   return {
-    ctx, store, writes, windowsCreated, send, engine, project, items, byName, workerTab, tabs, alarms, activated, navigate, navigations,
+    net, ctx, store, writes, windowsCreated, send, engine, project, items, byName, workerTab, tabs, alarms, activated, navigate, navigations,
     setRedirect(fn) {
       redirect = fn;
     },
@@ -200,6 +212,17 @@ function makeHarness() {
     async fireAlarm(name) {
       alarms.delete(name);
       on.alarm({ name });
+      await settle();
+    },
+    // The pause's time arriving, then the every-minute check going off.
+    async waitOutPause() {
+      assert.ok(store.arfEngine.resumeAt > Date.now(), "the pause has a time to end");
+      store.arfEngine.resumeAt = Date.now() - 1;
+      await this.heartbeat();
+    },
+    async heartbeat() {
+      assert.ok(alarms.has("arf-heartbeat"), "the every-minute check is running");
+      on.alarm({ name: "arf-heartbeat" });
       await settle();
     },
     async fireWatchdog() {
@@ -276,7 +299,7 @@ test("Google's CAPTCHA page pauses the run and brings the tab forward; solving i
   assert.strictEqual(h.engine().pauseKind, "captcha");
   assert.match(h.engine().pauseReason, /CAPTCHA showing for: A, B, C/);
   assert.ok(h.activated.includes(tab.id), "the CAPTCHA tab is brought to the front");
-  assert.ok(h.alarms.get("arf-watchdog-0").delayInMinutes >= 10, "a person gets 10 minutes");
+  assert.ok(h.alarms.get("arf-watchdog-0").delayInMinutes === 2, "a person gets 2 minutes");
 
   h.navigate(tab.id, searchUrl); // solved: Google sends the tab back to the search
   await settle();
@@ -411,18 +434,17 @@ test("repeated page loads off the search after a CAPTCHA never cause more than a
   assert.strictEqual(h.engine().isPaused, false, "arriving back on the search resumed the run");
 });
 
-test("CAPTCHA not solved in 10 minutes: companies blocked, run stays paused; Resume searches them again", async () => {
+test("CAPTCHA not solved in 2 minutes: companies blocked, run rests; Resume searches them again now", async () => {
   const h = makeHarness();
   await h.start(await h.create(["A", "B", "C"]));
   const tab = h.workerTab();
   h.navigate(tab.id, SORRY);
   await settle();
-  await h.fireWatchdog(); // the 10 minutes run out
+  await h.fireWatchdog(); // the 2 minutes run out
   assert.strictEqual(h.byName("A").status, "blocked");
   assert.strictEqual(h.engine().isPaused, true);
   assert.strictEqual(h.engine().pauseKind, "captcha_giveup");
 
-  // Even if it gets solved late, a give-up pause waits for Resume.
   await h.send({ type: "RESUME" });
   await settle();
   assert.strictEqual(h.byName("A").status, "pending", "Resume puts blocked companies back in the queue");
@@ -445,7 +467,7 @@ test("closing the worker tab mid-search loses nothing: its companies stay queued
   assert.deepStrictEqual(await h.answer(answers()), ["A", "B", "C"]);
 });
 
-test("closing the tab that shows the CAPTCHA keeps the run paused until Resume", async () => {
+test("closing the tab that shows the CAPTCHA rests the run, then it continues by itself", async () => {
   const h = makeHarness();
   await h.start(await h.create(["A", "B"]));
   const tab = h.workerTab();
@@ -453,9 +475,10 @@ test("closing the tab that shows the CAPTCHA keeps the run paused until Resume",
   await settle();
   await h.closeTab(tab.id);
   assert.strictEqual(h.engine().isPaused, true);
-  assert.strictEqual(h.engine().pauseKind, "manual");
   assert.match(h.engine().pauseReason, /closed before it was solved/);
   assert.strictEqual(h.byName("A").status, "pending");
+  await h.waitOutPause();
+  assert.deepStrictEqual(await h.answer(answers()), ["A", "B"]);
 });
 
 test("a tab that never reports back (page failed to load) counts one try, and the run moves on", async () => {
@@ -778,9 +801,9 @@ test("a 15-company batch is answered and read in full", async () => {
   assert.ok(h.items().every((c) => c.status === "found"));
 });
 
-// --- A CAPTCHA solved after the 10-minute give-up ---
+// --- A CAPTCHA solved after the give-up ---
 
-test("a CAPTCHA solved after the 10-minute give-up resumes the run by itself (the 'stuck on agriculture companies' report)", async () => {
+test("a CAPTCHA solved after the give-up resumes the run by itself (the 'stuck on agriculture companies' report)", async () => {
   const h = makeHarness();
   await h.start(await h.create(["A", "B", "C", "D"]));
   const tab = h.workerTab();
@@ -791,7 +814,7 @@ test("a CAPTCHA solved after the 10-minute give-up resumes the run by itself (th
   await settle();
   assert.match(h.tabs.get(tab.id).url, /\/sorry\/index\?continue=.*agriculture/, "on the short search's CAPTCHA");
 
-  await h.fireWatchdog(); // nobody solved it within 10 minutes
+  await h.fireWatchdog(); // nobody solved it within 2 minutes
   assert.strictEqual(h.engine().pauseKind, "captcha_giveup");
   assert.strictEqual(h.byName("A").status, "blocked");
 
@@ -816,7 +839,7 @@ test("during a CAPTCHA give-up pause, an ordinary page load does not resume the 
   assert.strictEqual(h.engine().pauseKind, "captcha_giveup");
   h.navigate(tab.id, `${SEARCH}something+else`); // no exemption token, not the stand-in search
   await settle();
-  assert.strictEqual(h.engine().isPaused, true, "still waiting for Resume");
+  assert.strictEqual(h.engine().isPaused, true, "still resting");
   assert.strictEqual(h.byName("A").status, "blocked");
 });
 
@@ -1003,4 +1026,426 @@ test("a Description-only answer written 'COMPANY n DESCRIPTION: ...' on one line
     assert.strictEqual(h.byName(n).description, `${n} makes bearings.`);
   }
   assert.strictEqual(h.project().counts.found, 3);
+});
+
+// --- No pause needs a click (runs left overnight) ---
+
+const waitMin = (h) => Math.round((h.engine().resumeAt - Date.now()) / 60000);
+async function captchaGiveUp(h) {
+  h.navigate(h.workerTab().id, SORRY);
+  await settle();
+  await h.fireWatchdog();
+  assert.strictEqual(h.engine().pauseKind, "captcha_giveup");
+}
+
+test("an unsolved CAPTCHA: the run rests 1, 2, 5, then 10 min and tries again by itself; an answer resets the wait", async () => {
+  const h = makeHarness();
+  await h.start(await h.create(["A", "B", "C", "D", "E", "F"]));
+  for (const min of [1, 2, 5, 10, 10]) {
+    await captchaGiveUp(h);
+    assert.strictEqual(waitMin(h), min);
+    await h.heartbeat();
+    assert.strictEqual(h.engine().isPaused, true, "not before its time");
+    await h.waitOutPause();
+    assert.strictEqual(h.engine().isPaused, false);
+  }
+  assert.deepStrictEqual(await h.answer(answers()), ["A", "B", "C"], "the blocked companies are searched again");
+  await h.nextBatch();
+  await captchaGiveUp(h);
+  assert.strictEqual(waitMin(h), 1);
+});
+
+test("a no-answer streak gives the used-up tries back and resumes by itself", async () => {
+  const h = makeHarness();
+  await h.start(await h.create(["A", "B", "C", "D", "E", "F"]));
+  for (let i = 0; i < 4; i++) {
+    await h.fireWatchdog();
+    await h.nextBatch();
+  }
+  assert.strictEqual(h.engine().pauseKind, "empty_streak");
+  for (const c of h.items()) assert.deepStrictEqual([c.status, c.attempts], ["pending", 0], c.company_name);
+  await h.waitOutPause();
+  assert.deepStrictEqual(await h.answer(answers()), ["A", "B", "C"]);
+});
+
+test("companies that never get an answer can't hold up the run for ever", async () => {
+  const h = makeHarness();
+  await h.start(await h.create(["A", "B", "C"]));
+  let pauses = 0;
+  for (let i = 0; i < 40 && h.engine().isRunning; i++) {
+    if (h.engine().isPaused) {
+      pauses++;
+      await h.waitOutPause();
+    } else {
+      await h.fireWatchdog();
+      await h.nextBatch();
+    }
+  }
+  assert.strictEqual(h.engine().isRunning, false, `finished (after ${pauses} pauses)`);
+  assert.ok(h.items().every((c) => c.status === "not_found"));
+});
+
+test("with the internet down the run stays paused, uses up no tries, and resumes once it is back", async () => {
+  const h = makeHarness();
+  await h.start(await h.create(["A", "B", "C"]));
+  await h.restartChrome();
+  h.net.online = false;
+  for (let i = 0; i < 5; i++) {
+    await h.waitOutPause();
+    assert.strictEqual(h.engine().isPaused, true);
+    assert.match(h.engine().pauseReason, /internet looks down/);
+  }
+  assert.strictEqual(h.byName("A").attempts, 0);
+  h.net.online = true;
+  await h.waitOutPause();
+  assert.deepStrictEqual(await h.answer(answers()), ["A", "B", "C"]);
+});
+
+test("after a Chrome restart the run continues by itself, but not before an AI-limit cool-down is over", async () => {
+  const h = makeHarness();
+  await h.start(await h.create(["A", "B", "C"]));
+  await h.restartChrome();
+  assert.strictEqual(waitMin(h), 1);
+  await h.waitOutPause();
+  await hitLimit(h);
+  await h.restartChrome();
+  assert.strictEqual(waitMin(h), 5);
+  await h.waitOutPause();
+  assert.deepStrictEqual(await h.answer(answers()), ["A", "B", "C"]);
+});
+
+test("Stop pressed while paused, or while the internet check is under way, stays stopped", async () => {
+  const h = makeHarness();
+  await h.start(await h.create(["A"]));
+  await captchaGiveUp(h);
+  h.store.arfEngine.resumeAt = Date.now() - 1;
+  h.ctx.fetch = async () => {
+    await h.send({ type: "STOP" });
+    return {};
+  };
+  await h.heartbeat();
+  assert.strictEqual(h.engine().isRunning, false);
+  await h.heartbeat();
+  assert.strictEqual(h.engine().isRunning, false);
+  assert.strictEqual(h.alarms.has("arf-heartbeat"), false, "the check ends with the run");
+});
+
+test("Google's AI limit straight after a solved inline CAPTCHA doesn't leave the run waiting for that CAPTCHA", async () => {
+  for (const where of ["results", "ai_mode"]) {
+    const h = makeHarness();
+    await h.start(await h.create(["A", "B", "C", "D"]));
+    const tab = h.workerTab();
+    const sender = { tab: { id: tab.id, url: tab.url } };
+    const { batchToken } = await h.send({ type: "GET_CURRENT" }, sender);
+    await h.send({ type: "CAPTCHA_DETECTED", batchToken }, sender);
+    await h.send({ type: "AI_LIMITED", batchToken, where }, sender);
+    await settle();
+    assert.deepStrictEqual(h.engine().captchaTabIds, [], where);
+    if (where === "results") await fireCooldown(h);
+    assert.strictEqual(h.engine().isPaused, false, where);
+  }
+});
+
+test("a CAPTCHA the page itself gave up on also ends by itself", async () => {
+  const h = makeHarness();
+  await h.start(await h.create(["A"]));
+  const tab = h.workerTab();
+  const sender = { tab: { id: tab.id, url: tab.url } };
+  const { batchToken, items } = await h.send({ type: "GET_CURRENT" }, sender);
+  await h.send({ type: "CAPTCHA_DETECTED", batchToken }, sender);
+  await h.send({ type: "RESULT", batchToken, results: items.map((it) => ({ itemId: it.itemId, status: "blocked" })) }, sender);
+  await settle();
+  await h.waitOutPause();
+  assert.deepStrictEqual(await h.answer(answers()), ["A"]);
+});
+
+test("lost timers are put back: idle tab, busy tab, and a CAPTCHA pause no tab can end", async () => {
+  const h = makeHarness();
+  await h.start(await h.create(["A", "B", "C", "D"]));
+  h.alarms.delete("arf-watchdog-0");
+  await h.heartbeat();
+  assert.ok(h.alarms.has("arf-watchdog-0"), "busy tab has its stuck-detector again");
+  await h.answer(answers());
+  h.alarms.delete("arf-next-0");
+  await h.heartbeat();
+  assert.ok(h.alarms.has("arf-next-0"), "idle tab has a next search again");
+  await h.ctx.mutateEngine(() => ({ isPaused: true, pauseKind: "captcha", captchaTabIds: [999] }));
+  await h.heartbeat();
+  await h.waitOutPause();
+  assert.deepStrictEqual(await h.answer(answers()), ["D"]);
+});
+
+test("the tab stuck on an unsolved CAPTCHA is closed and the retry runs in a new one", async () => {
+  const h = makeHarness();
+  await h.start(await h.create(["A", "B", "C"]));
+  const old = h.workerTab().id;
+  await captchaGiveUp(h);
+  assert.ok(h.tabs.has(old), "left open during the rest, so it can still be solved");
+  await h.waitOutPause();
+  assert.ok(!h.tabs.has(old), "the stuck tab is closed");
+  assert.notStrictEqual(h.workerTab().id, old);
+  assert.strictEqual(h.tabs.size, 1, "no windows pile up");
+  assert.deepStrictEqual(await h.answer(answers()), ["A", "B", "C"], "closing it did not disturb the new search");
+  const kept = h.workerTab().id;
+  h.navigate(kept, "about:blank");
+  await h.nextBatch();
+  assert.ok(h.tabs.has(kept), "a working tab is kept");
+});
+
+test("a search page that failed to load is opened again without counting a try, a limited number of times", async () => {
+  const wait = () => new Promise((r) => setTimeout(r, 400));
+  const h = makeHarness();
+  h.net.fast = true;
+  h.net.errorPage = true;
+  await h.start(await h.create(["A", "B", "C"]));
+  await wait();
+  const searches = h.navigations.filter((u) => u.startsWith(SEARCH)).length;
+  assert.strictEqual(searches, 7, "the first try and 6 more");
+  assert.ok(h.alarms.has("arf-watchdog-0"), "then the watchdog takes over");
+
+  const g = makeHarness();
+  g.net.fast = true;
+  g.net.errorPage = true;
+  await g.start(await g.create(["A", "B", "C"]));
+  g.net.errorPage = false;
+  await wait();
+  assert.strictEqual(g.byName("A").attempts, 0);
+  assert.deepStrictEqual(await g.answer(answers()), ["A", "B", "C"]);
+});
+
+test("Stop while a failed page waits to be reopened: nothing is opened", async () => {
+  const h = makeHarness();
+  h.net.errorPage = true;
+  h.net.fast = true;
+  await h.start(await h.create(["A"]));
+  await h.send({ type: "STOP" });
+  const before = h.navigations.length;
+  await new Promise((r) => setTimeout(r, 400));
+  assert.strictEqual(h.navigations.length, before);
+});
+
+test("a block page with no CAPTCHA on it is not waited on: short rest, new tab, same companies", async () => {
+  const h = makeHarness();
+  h.net.deadBlockPage = true;
+  await h.start(await h.create(["A", "B", "C"]));
+  const old = h.workerTab().id;
+  h.navigate(old, SORRY);
+  await settle();
+  assert.strictEqual(h.engine().pauseKind, "captcha_giveup", "without the 2-minute wait");
+  assert.match(h.engine().pauseReason, /without offering a CAPTCHA/);
+  assert.strictEqual(waitMin(h), 1);
+  h.net.deadBlockPage = false;
+  await h.waitOutPause();
+  assert.ok(!h.tabs.has(old));
+  assert.deepStrictEqual(await h.answer(answers()), ["A", "B", "C"]);
+});
+
+const IP_CHANGED = "1.2.3.4 \u2260 5.6.7.8";
+const later = (ms = 300) => new Promise((r) => setTimeout(r, ms));
+
+test("IP changed during Google's check: the search is opened again in the same tab, without a rest", async () => {
+  const h = makeHarness();
+  h.net.fast = true;
+  await h.start(await h.create(["A", "B", "C"]));
+  const tab = h.workerTab().id;
+  const before = h.navigations.filter((u) => u.startsWith(SEARCH)).length;
+  const oldToken = h.engine().workers[0].batchToken;
+  h.net.deadBlockPage = IP_CHANGED;
+  h.navigate(tab, SORRY);
+  await later();
+  assert.notStrictEqual(h.engine().workers[0].batchToken, oldToken, "a new id, so the tab may use AI Mode again");
+  assert.strictEqual(h.navigations.filter((u) => u.startsWith(SEARCH)).length, before + 1);
+  assert.strictEqual(h.engine().isPaused, false);
+  assert.strictEqual(h.engine().captchaPauses || 0, 0);
+  assert.strictEqual(h.workerTab().id, tab);
+  assert.strictEqual(h.byName("A").attempts, 0);
+  assert.deepStrictEqual(await h.answer(answers()), ["A", "B", "C"]);
+});
+
+test("IP page again after every refresh: 2 refreshes, then the normal rest naming both addresses", async () => {
+  const h = makeHarness();
+  h.net.fast = true;
+  await h.start(await h.create(["A", "B", "C"]));
+  h.net.deadBlockPage = IP_CHANGED;
+  for (let i = 0; i < 3; i++) {
+    assert.strictEqual(h.engine().isPaused, false, `block ${i + 1}`);
+    h.navigate(h.workerTab().id, SORRY);
+    await later();
+  }
+  assert.strictEqual(h.engine().pauseKind, "captcha_giveup");
+  assert.match(h.engine().pauseReason, /1\.2\.3\.4 \u2260 5\.6\.7\.8/);
+  assert.strictEqual(waitMin(h), 1);
+});
+
+test("IP page, then a real CAPTCHA after the refresh: that one is waited for, not refreshed", async () => {
+  const h = makeHarness();
+  h.net.fast = true;
+  await h.start(await h.create(["A", "B", "C"]));
+  h.net.deadBlockPage = IP_CHANGED;
+  h.navigate(h.workerTab().id, SORRY);
+  await later();
+  h.net.deadBlockPage = false;
+  const before = h.navigations.length;
+  h.navigate(h.workerTab().id, SORRY);
+  await later();
+  assert.strictEqual(h.engine().pauseKind, "captcha");
+  assert.strictEqual(h.navigations.length, before + 1, "only the block itself");
+});
+
+test("four tabs with the IP page: each is refreshed and the run goes on", async () => {
+  const h = makeHarness();
+  h.net.fast = true;
+  await h.start(await h.create(Array.from({ length: 12 }, (_, i) => `C${i}`), { concurrency: 4 }));
+  await later(400);
+  const ids = h.engine().workers.map((w) => w.tabId);
+  h.net.deadBlockPage = IP_CHANGED;
+  for (const id of ids) h.navigate(id, SORRY);
+  await later(600);
+  assert.strictEqual(h.engine().isPaused, false);
+  assert.deepStrictEqual(h.engine().workers.map((w) => w.tabId), ids);
+  assert.ok(ids.every((id) => h.tabs.get(id).url.startsWith(SEARCH)));
+});
+
+test("a search page that hangs while loading is opened again, twice at most; one that loaded is not", async () => {
+  const count = (h) => h.navigations.filter((u) => u.startsWith(SEARCH)).length;
+  const h = makeHarness();
+  h.net.fast = true;
+  h.net.hangs = true;
+  await h.start(await h.create(["A"]));
+  await later();
+  assert.strictEqual(count(h), 3);
+  assert.strictEqual(h.byName("A").attempts || 0, 0);
+  const g = makeHarness();
+  g.net.fast = true;
+  await g.start(await g.create(["A"]));
+  await later();
+  assert.strictEqual(count(g), 1);
+});
+
+const HK = "https://www.google.com.hk/search?q=I%20will%20list&hl=en&pws=0";
+async function tellUnavailable(h, where) {
+  const tab = h.workerTab();
+  const { batchToken } = h.engine().workers[0];
+  await h.send({ type: "AI_UNAVAILABLE", batchToken, where }, { tab: { id: tab.id, url: tab.url } });
+  await settle();
+}
+
+test("Google moves the search to google.com.hk: no waiting, no tries, looks again after 1, 2, 5, 5 min", async () => {
+  const h = makeHarness();
+  await h.start(await h.create(["A", "B", "C"]));
+  for (const min of [1, 2, 5, 5]) {
+    h.navigate(h.workerTab().id, HK);
+    await settle();
+    assert.strictEqual(h.engine().pauseKind, "ai_unavailable");
+    assert.match(h.engine().pauseReason, /google\.com\.hk.*continues by itself/);
+    assert.strictEqual(waitMin(h), min);
+    for (const n of ["A", "B", "C"]) assert.strictEqual(h.byName(n).attempts || 0, 0);
+    await h.waitOutPause();
+    assert.ok(h.workerTab().url.startsWith(SEARCH), "back on google.com");
+  }
+  assert.deepStrictEqual(await h.answer(answers()), ["A", "B", "C"]);
+  assert.strictEqual(h.engine().unavailablePauses, 0, "an answer resets the waits");
+});
+
+test("four tabs on google.com.hk are one pause, and every batch is given back", async () => {
+  const h = makeHarness();
+  h.net.fast = true;
+  await h.start(await h.create(Array.from({ length: 12 }, (_, i) => `C${i}`), { concurrency: 4 }));
+  await later();
+  for (const w of h.engine().workers) h.navigate(w.tabId, HK);
+  await later();
+  assert.strictEqual(waitMin(h), 1);
+  assert.strictEqual(h.engine().unavailablePauses, 1);
+  assert.ok(h.engine().workers.every((w) => !w.currentItemIds.length));
+  for (let i = 0; i < 12; i++) assert.strictEqual(h.byName(`C${i}`).attempts || 0, 0);
+});
+
+test("a CAPTCHA solved onto google.com.hk doesn't leave the run waiting for the CAPTCHA", async () => {
+  const h = makeHarness();
+  await h.start(await h.create(["A"]));
+  h.navigate(h.workerTab().id, SORRY);
+  await settle();
+  h.navigate(h.workerTab().id, HK);
+  await settle();
+  assert.strictEqual(h.engine().pauseKind, "ai_unavailable");
+  assert.deepStrictEqual(h.engine().captchaTabIds, []);
+});
+
+test("'AI Mode is not available' pauses at once; a page with no AI sign only the second time in a row", async () => {
+  const h = makeHarness();
+  await h.start(await h.create(["A"]));
+  await tellUnavailable(h, "ai_mode");
+  assert.strictEqual(h.engine().pauseKind, "ai_unavailable");
+  assert.strictEqual(h.byName("A").attempts || 0, 0);
+
+  const g = makeHarness();
+  await g.start(await g.create(["A"]));
+  await tellUnavailable(g, "no_tab");
+  assert.strictEqual(g.engine().isPaused, false, "once can be a coincidence");
+  assert.strictEqual(g.byName("A").attempts, 1);
+  await g.ctx.processNext(0);
+  await settle();
+  for (let i = 0; i < 3; i++) {
+    await tellUnavailable(g, "no_tab");
+    assert.strictEqual(g.engine().pauseKind, "ai_unavailable");
+    assert.strictEqual(g.byName("A").attempts, 1, "no more tries counted, however long it lasts");
+    await g.waitOutPause();
+  }
+});
+
+test("Stop while an IP refresh is due: nothing is opened", async () => {
+  const h = makeHarness();
+  await h.start(await h.create(["A"]));
+  h.net.deadBlockPage = IP_CHANGED;
+  h.net.fast = true;
+  h.navigate(h.workerTab().id, SORRY);
+  await h.send({ type: "STOP" });
+  const before = h.navigations.length;
+  await later();
+  assert.strictEqual(h.navigations.length, before);
+});
+
+test("four tabs blocked one after another are one block: the rest is the first, short one", async () => {
+  const h = makeHarness();
+  h.net.fast = true; // the tabs' staggered start
+  await h.start(await h.create(Array.from({ length: 12 }, (_, i) => `C${i}`), { concurrency: 4 }));
+  await new Promise((r) => setTimeout(r, 400));
+  const ids = h.engine().workers.map((w) => w.tabId);
+  assert.ok(ids.every((id) => id != null), "all four are searching");
+  h.net.deadBlockPage = true;
+  for (const id of ids) {
+    h.navigate(id, SORRY);
+    await settle();
+  }
+  assert.strictEqual(h.engine().pauseKind, "captcha_giveup");
+  assert.strictEqual(waitMin(h), 1);
+  h.net.deadBlockPage = false;
+  await h.waitOutPause();
+  await new Promise((r) => setTimeout(r, 400));
+  assert.ok(ids.every((id) => !h.tabs.has(id)), "all four stuck tabs are replaced");
+  h.net.deadBlockPage = true;
+  h.navigate(h.engine().workers[0].tabId, SORRY);
+  await settle();
+  assert.strictEqual(waitMin(h), 2, "blocked again after the retry: now the next, longer rest");
+});
+
+test("'Cannot contact reCAPTCHA' freezes the tab: the wait ends early; a CAPTCHA that still works is waited for", async () => {
+  const wait = () => new Promise((r) => setTimeout(r, 300));
+  const h = makeHarness();
+  h.net.fast = true;
+  await h.start(await h.create(["A", "B", "C"]));
+  const old = h.workerTab().id;
+  h.navigate(old, SORRY);
+  await settle();
+  await wait();
+  assert.strictEqual(h.engine().pauseKind, "captcha", "a working CAPTCHA keeps its 2 minutes");
+  h.net.frozen = true;
+  await wait();
+  assert.strictEqual(h.engine().pauseKind, "captcha_giveup");
+  assert.match(h.engine().pauseReason, /connection dropped/);
+  assert.strictEqual(waitMin(h), 1);
+  h.net.frozen = false;
+  await h.waitOutPause();
+  assert.ok(!h.tabs.has(old), "the frozen tab is closed");
+  assert.deepStrictEqual(await h.answer(answers()), ["A", "B", "C"]);
 });
